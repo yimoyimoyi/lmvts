@@ -203,6 +203,27 @@ class BaseVisionClient implements VisionClient {
       timeout: timeoutMs,
     });
 
+    // 检查 HTTP 状态码，返回人类可读的错误描述
+    if (response.statusCode >= 400) {
+      const codeHint = describeHttpStatus(response.statusCode);
+      // 尝试解析响应 body 以获取更具体的 error 信息
+      let detail = "";
+      try {
+        const errBody = JSON.parse(response.body);
+        detail = errBody.error?.message || errBody.error?.code || "";
+      } catch { /* ignore */ }
+
+      const msg = [
+        `❌ ${this.displayName} API 请求失败（${response.statusCode}）`,
+        ``,
+        codeHint,
+        detail ? `\n    API 返回: ${detail}` : "",
+        `\n    API 端点: ${baseUrl}`,
+        `    模型: ${model || "未指定"}`,
+      ].join("\n");
+      throw new Error(msg);
+    }
+
     const parsed = JSON.parse(response.body);
     if (parsed.error) {
       throw new Error(`${this.displayName} API 错误: ${parsed.error.message || JSON.stringify(parsed.error)}`);
@@ -211,6 +232,88 @@ class BaseVisionClient implements VisionClient {
     const content_text: string = parsed.choices?.[0]?.message?.content ?? "";
     return content_text;
   }
+}
+
+// ──── HTTP 状态码释义 ────
+
+const STATUS_CODE_HINTS: Record<number, { title: string; cause: string; fix: string }> = {
+  400: {
+    title: "请求格式错误",
+    cause: "发送的请求体不符合 API 要求（如 messages 格式错误、图片数据损坏等）",
+    fix: "检查图片数据是否完整有效，或切换为较小的图片重试",
+  },
+  401: {
+    title: "认证失败",
+    cause: "API Key 无效、已过期、或被吊销",
+    fix: "检查对应供应商的 API Key 是否正确设置，或重新生成",
+  },
+  402: {
+    title: "余额不足 / 需要付费",
+    cause: "账户余额不足或该模型需要付费才能使用",
+    fix: "检查账户余额，充值后重试，或切换为免费模型",
+  },
+  403: {
+    title: "无权访问",
+    cause: "API Key 没有调用该模型的权限，或模型已被下架",
+    fix: "确认该模型对你的账户可用，或切换为其他模型",
+  },
+  404: {
+    title: "模型或接口不存在",
+    cause: "请求的模型名不存在、API 路径错误、或服务已下线",
+    fix: "检查 MODEL_NAME 是否正确，确认 API 端点和路径无误",
+  },
+  408: {
+    title: "请求超时",
+    cause: "API 服务端响应时间超过限制（图片过大或服务繁忙）",
+    fix: "用 scale 缩小截图再试，或增加 timeoutMs 配置",
+  },
+  413: {
+    title: "图片文件过大",
+    cause: "发送的图片超过 API 的尺寸或大小限制",
+    fix: "先用 resize_image 缩小图片，或降低 scale 值",
+  },
+  415: {
+    title: "不支持的图片格式",
+    cause: "API 不支持该图片的 MIME 类型",
+    fix: "将图片转为 JPEG 或 PNG 格式后重试",
+  },
+  429: {
+    title: "请求频率超限",
+    cause: "短时间内请求次数过多，触发了速率限制",
+    fix: "等待一段时间后重试（已内置自动重试机制）",
+  },
+  500: {
+    title: "服务端内部错误",
+    cause: "视觉 API 服务端发生临时故障",
+    fix: "等待片刻后重试（已内置自动重试机制）",
+  },
+  502: {
+    title: "网关错误",
+    cause: "API 网关或上游服务暂时不可用",
+    fix: "检查 API 端点 URL 是否正确，稍后重试",
+  },
+  503: {
+    title: "服务暂不可用",
+    cause: "API 服务正在维护或过载",
+    fix: "稍后重试，或切换为其他供应商",
+  },
+  504: {
+    title: "网关超时",
+    cause: "API 服务端处理超时",
+    fix: "检查网络连接，或减小图片尺寸后重试",
+  },
+};
+
+function describeHttpStatus(statusCode: number): string {
+  const hint = STATUS_CODE_HINTS[statusCode];
+  if (!hint) {
+    return `HTTP ${statusCode}：请求失败`;
+  }
+  return [
+    `🔥 ${hint.title}`,
+    `   原因：${hint.cause}`,
+    `   建议：${hint.fix}`,
+  ].join("\n");
 }
 
 // ──── HTTP 请求 ────

@@ -200,7 +200,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
   } catch (err: any) {
     const msg = sanitizeError(err.message || String(err));
     logger.error(`工具 ${name} 执行失败`, { error: msg });
-    return { content: [{ type: "text", text: `工具 ${name} 执行失败: ${msg}` }], isError: true };
+    // 错误消息已自带格式时（如 HTTP 状态码友好提示），不加前缀
+    const display = /^[❌🔥⚠️]/.test(msg) ? msg : `工具 ${name} 执行失败: ${msg}`;
+    return { content: [{ type: "text", text: display }], isError: true };
   }
 });
 
