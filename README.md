@@ -1,29 +1,47 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.3.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.4.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/MCP-Server-orange" alt="MCP Server">
   <img src="https://img.shields.io/badge/transport-stdio%20%7C%20http-brightgreen" alt="Transport">
+  <img src="https://img.shields.io/badge/providers-14%20presets-purple" alt="14 Providers">
 </p>
 
 <h1 align="center">📷 lmvts</h1>
 <p align="center"><b>L</b>anguage <b>M</b>odel <b>V</b>isual <b>T</b>ool <b>S</b>erver</p>
-<p align="center"><i>通用 MCP Server —— 让 AI 通过外部视觉 API "看"到屏幕</i></p>
+<p align="center"><i>通用 MCP Server —— 让 AI 通过视觉 API "看"到你的屏幕</i></p>
 
 <p align="center">
   兼容任意 MCP 客户端：
   <b>Claude Code</b> ·
   <b>Continue.dev</b> ·
-  <b>VS Code</b> ·
-  <b>Cline</b> ·
+  <b>VS Code (Cline)</b> ·
   <b>自定义客户端</b>
 </p>
 
 ---
 
-## 概述
+## 📋 目录
 
-**lmvts** 是一个通用 MCP (Model Context Protocol) Server，为 AI Agent 提供屏幕截图和视觉分析能力。它解决了 LLM 的核心局限——**无法直接看到界面**。
+- [概述](#-概述)
+- [快速开始](#-快速开始)
+- [供应商配置](#-供应商配置)
+- [工具参考](#-工具参考)
+- [Task Type 系统](#-task-type-系统)
+- [智能图片处理](#-智能图片处理)
+- [工作流示例](#-工作流示例)
+- [Claude Code 集成](#-claude-code-集成)
+- [传输方式](#-传输方式)
+- [Resources](#-resources)
+- [项目结构](#-项目结构)
+- [技术细节](#-技术细节)
+- [常见问题](#-常见问题)
+
+---
+
+## 🚀 概述
+
+**lmvts** 是一个通用 MCP Server，为 AI Agent 提供**屏幕截图**和**视觉分析**能力。AI 可以"看到"你的屏幕、分析界面、检查错误、验证改动效果。
 
 ### 工作方式
 
@@ -31,45 +49,28 @@
 你: "帮我看看 VS Code 里有什么错误？"
   │
   ▼
-AI Agent → observe({ prompt: "代码错误？", target: "VS Code" })
-  │                           │
-  │    ┌──────────────────────┘
-  │    ▼
-  │   screenshot（截取 VS Code 窗口）
-  │    │
-  │    ▼
-  │   resize_image（缩放节省 token）
-  │    │
-  │    ▼
-  │   analyze_image → llama.cpp / OpenAI / 其他视觉 API
-  │    │
-  │    ▼
-  │   返回文字分析结果
+AI → observe({ prompt: "代码错误？", target: "VS Code", task_type: "debug" })
   │
-  ▼
-你: "哦，第42行少了个括号，马上改"
+  ├─ 1. 截图：找到 VS Code 窗口并截取
+  ├─ 2. 压缩：sharp 引擎自动压缩至最佳尺寸
+  ├─ 3. 分析：调用视觉 API（llama.cpp / GPT-4o / 其他）
+  └─ 4. 返回："终端显示 TypeError at line 42..."
 ```
 
-### 关键设计
+### 核心特性
 
-| 原则 | 说明 |
+| 特性 | 说明 |
 |------|------|
-| 🛡️ **图片不给 LLM** | 截图只发给外部视觉 API，AI 只接收文字描述 |
-| 🔧 **API 无关** | 兼容任意 OpenAI 格式的视觉模型（llama.cpp、GPT-4o、Ollama 等） |
-| 🎯 **自由 prompt** | 分析指令由你决定，工具不预设模板 |
-| 🔄 **多配置切换** | 可同时配置多个视觉后端，随时切换 |
-| 🌐 **传输无关** | 支持 stdio 和 HTTP 两种传输方式 |
+| 🛡️ **图片不给 LLM** | 截图只发给外部视觉 API，AI 只接收文字描述，数据安全 |
+| 🔌 **14 家供应商预设** | 国内外主流视觉 API 一键切换，无需改配置 |
+| 🎯 **任务感知分析** | `task_type` 自动优化压缩策略 + 追加专业提示词 |
+| 🖼️ **智能图片处理** | sharp 引擎：自动压缩、长图裁剪、SSRF 防护、LRU 缓存 |
+| 🌐 **双传输模式** | stdio（桌面客户端）+ HTTP StreamableHTTP（远程部署） |
+| 🔄 **自动视觉验证** | UI 改动后自动截图验证（搭配 `/visual-verify` skill） |
 
 ---
 
-## 快速开始
-
-### 前置条件
-
-- **Node.js** >= 18
-- **视觉 API**（任选其一）：
-  - 本地 [llama.cpp](https://github.com/ggerganov/llama.cpp) 服务器（默认）
-  - OpenAI / DeepSeek / Ollama / 任意 OpenAI 兼容 API
+## ⚡ 快速开始
 
 ### 安装
 
@@ -80,28 +81,24 @@ npm install
 npm run build
 ```
 
-## 连接方式
-
-lmvts 支持两种传输方式，适配不同的使用场景：
-
-### 方式一：stdio（默认）—— 桌面 MCP 客户端
-
-适用于 Claude Code、Continue.dev、VS Code 扩展等桌面端 MCP 客户端。
-
-**启动：**
+### 启动
 
 ```bash
+# stdio 模式（默认，桌面 MCP 客户端用）
 node dist/index.js
-# 默认 stdio 模式，通过标准输入/输出与客户端通信
+
+# HTTP 模式（远程部署 / Web 客户端）
+node dist/index.js --http --port=3100
 ```
 
-**注册到 Claude Code：**
+### 注册到 MCP 客户端
 
+**Claude Code：**
 ```bash
 claude mcp add lmvts --scope user -- node /绝对路径/to/lmvts/dist/index.js
 ```
 
-**注册到其他 MCP 客户端：**
+**其他客户端（Continue.dev / VS Code Cline / 等）：** 在 MCP 配置中添加：
 
 ```json
 {
@@ -114,72 +111,100 @@ claude mcp add lmvts --scope user -- node /绝对路径/to/lmvts/dist/index.js
 }
 ```
 
-### 方式二：HTTP —— 远程/Web MCP 客户端
+---
 
-适用于远程部署、Web 应用、或任意支持 StreamableHTTP 协议的客户端。
+## 🔌 供应商配置
 
-**启动：**
+lmvts 支持 14 家预设供应商 + 自定义预留，全部使用 OpenAI 兼容格式。
 
-```bash
-# 默认端口 3100
-node dist/index.js --http
+### 一键切换
 
-# 指定端口
-node dist/index.js --http --port=8080
-
-# 自定义跨域
-node dist/index.js --http --port=8080 --origin=https://myapp.com
-```
-
-**验证连接：**
+设置 `VISION_PROVIDER` + 对应 API Key 即可切换：
 
 ```bash
-curl -X POST http://localhost:3100 \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json, text/event-stream" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+# 示例：切换到阿里 Qwen
+export VISION_PROVIDER=qwen
+export DASHSCOPE_API_KEY=sk-xxx
 ```
 
-### Claude Code Skill 自动安装
+| 供应商 | 环境变量 | 默认模型 |
+|--------|---------|----------|
+| **local-llama** ⭐默认 | — | auto（当前加载的模型） |
+| **OpenAI** | `OPENAI_API_KEY` | gpt-4o |
+| **DeepSeek** | `DEEPSEEK_API_KEY` | deepseek-vl2 |
+| **OpenRouter** | `OPENROUTER_API_KEY` | openai/gpt-4o |
+| **Together AI** | `TOGETHER_API_KEY` | Llama-3.2-90B-Vision |
+| **Groq** | `GROQ_API_KEY` | llama-3.2-90b-vision-preview |
+| **GitHub Models** | `GITHUB_TOKEN` | gpt-4o |
+| **智谱 GLM** 🇨🇳 | `ZHIPU_API_KEY` | glm-4.6v |
+| **硅基流动** 🇨🇳 | `SILICONFLOW_API_KEY` | deepseek-ai/DeepSeek-OCR |
+| **阿里 Qwen** 🇨🇳 | `DASHSCOPE_API_KEY` | qwen3-vl-flash |
+| **火山引擎 Doubao** 🇨🇳 | `VOLCENGINE_API_KEY` | doubao-seed-1-6-flash |
+| **腾讯混元** 🇨🇳 | `HUNYUAN_API_KEY` | hunyuan-t1-vision |
+| **月之暗面 Moonshot** 🇨🇳 | `MOONSHOT_API_KEY` | moonshot-v1-vision-preview |
+| **自定义** 🛠️ | `CUSTOM_API_KEY` + `CUSTOM_BASE_URL` | 自定义 |
 
-如果使用 Claude Code，`npm install` 会自动通过 `postinstall` 脚本安装 Skill 和规则文件：
+### 自定义端点
 
-- **`/lmvts-mcp`** 命令唤起技能指南
-- 提到"截图""分析界面"时自动触发
+所有供应商支持环境变量覆盖默认 API 地址：
 
-> 如果未生效，可手动运行：`npm run setup`
+```bash
+# 格式：{供应商名大写}_BASE_URL
+export OPENAI_BASE_URL=https://my-proxy.com/v1
+export DEEPSEEK_BASE_URL=https://custom-deepseek-endpoint.com/v1
+export ZHIPU_BASE_URL=https://your-glm-proxy.com/v1
+```
+
+### 自定义供应商（万能预留）
+
+适配任意 OpenAI 兼容 API：
+
+```bash
+export VISION_PROVIDER=custom
+export CUSTOM_API_KEY=sk-xxx
+export CUSTOM_BASE_URL=https://your-api.com/v1
+export MODEL_NAME=your-model-name
+```
+
+> 支持不同的认证方式：Bearer Token、X-API-Key、自定义 Header（`CUSTOM_AUTH_HEADER`）
+
+### 旧方式兼容
+
+原有的 `LMVTS_VISION_CONFIGS` JSON 数组仍可用，优先级高于 `VISION_PROVIDER`：
+
+```bash
+export LMVTS_VISION_CONFIGS='[
+  {"name":"my-openai","baseUrl":"https://api.openai.com/v1","apiKey":"sk-xxx","model":"gpt-4o"},
+  {"name":"my-local","baseUrl":"http://127.0.0.1:8080/v1"}
+]'
+```
 
 ---
 
-## 工具
+## 🛠 工具参考
 
-### 🔍 `observe` —— 一步到位观察
+### 🔍 `observe` — 一步到位观察 ⭐
 
-**截图 + 分析一步完成，直接返回文字结果。** 最常用的工具。
+**截图 + 分析一步完成，直接返回文字。** 最常用的工具。
 
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `prompt` | string | ✅ | 分析指令 |
-| `target` | string | ❌ | 观察目标：`"screen"`（全屏）或窗口标题关键词 |
-| `scale` | number | ❌ | 缩放比例 0.1~1.0（默认 0.5） |
-| `config_name` | string | ❌ | 指定视觉 API 配置 |
+| 参数 | 类型 | 必填 | 默认 | 说明 |
+|------|------|------|------|------|
+| `prompt` | string | ✅ | — | 分析指令 |
+| `target` | string | ❌ | `"screen"` | 全屏 或 窗口标题关键词（如 `"VS Code"`） |
+| `scale` | number | ❌ | `0.5` | 截图缩放比例 |
+| `task_type` | enum | ❌ | `"auto"` | 任务类型（见下方） |
+| `config_name` | string | ❌ | — | 指定 API 配置 |
 
-**示例：**
-
-```
-# 观察全屏
-observe({ prompt: "桌面有哪些窗口？" })
-
-# 观察指定窗口（自动按标题模糊匹配）
-observe({ prompt: "代码编译有错误吗？", target: "VS Code" })
-
-# 区域观察+精细控制
-observe({ prompt: "按钮位置", target: "Chrome", scale: 0.3 })
+```js
+observe({ prompt: "代码有错误吗？", target: "VS Code", task_type: "debug" })
+observe({ prompt: "这个页面的布局有什么问题？", task_type: "ui" })
+observe({ prompt: "提取所有可见文字", task_type: "ocr" })
+observe({ prompt: "按钮位置在哪？", target: "Chrome", scale: 0.3 })
 ```
 
-### 📸 `screenshot` —— 截图
+### 📸 `screenshot` — 截图
 
-截图保存到临时目录，返回 base64 数据供后续分析。
+截图保存到临时目录，返回 base64 + Data URI。
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
@@ -188,17 +213,32 @@ observe({ prompt: "按钮位置", target: "Chrome", scale: 0.3 })
 | `region` | object | ❌ | `{x, y, width, height}`（`mode=region` 时需要） |
 | `scale` | number | ❌ | 缩放比例 0.1~1.0 |
 
-### 🧠 `analyze_image` —— 视觉分析
+```js
+screenshot({ mode: "fullscreen", scale: 0.5 })
+screenshot({ mode: "list" })                    // 列出窗口
+screenshot({ mode: "window", windowId: "123" }) // 指定窗口
+screenshot({ mode: "region", region: { x: 0, y: 0, width: 500, height: 300 } })
+```
 
-将截图的 base64 发给视觉 API 分析。
+### 🧠 `analyze_image` — 视觉分析
+
+将图片发送给视觉 API 分析。支持多种输入格式：base64、Data URI、本地文件路径、HTTP(S) URL。
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `image_base64` | string | ✅ | 截图 base64 数据 |
+| `image_base64` | string | ✅ | 图片数据 |
 | `prompt` | string | ✅ | 分析指令 |
-| `config_name` | string | ❌ | 视觉 API 配置名 |
+| `task_type` | enum | ❌ | 任务类型 |
+| `config_name` | string | ❌ | API 配置名 |
 
-### 📏 `resize_image` —— 缩放图片
+```js
+analyze_image({ image_base64: "...", prompt: "描述这个界面", task_type: "ui" })
+analyze_image({ image_base64: "data:image/png;base64,...", prompt: "提取文字", task_type: "ocr" })
+analyze_image({ image_base64: "/path/to/screenshot.png", prompt: "有什么问题？" })
+analyze_image({ image_base64: "https://example.com/screenshot.png", prompt: "分析" })
+```
+
+### 📏 `resize_image` — 缩放图片
 
 高分辨率截图缩小后可减少 70%+ token 消耗。
 
@@ -207,127 +247,191 @@ observe({ prompt: "按钮位置", target: "Chrome", scale: 0.3 })
 | `image_base64` | string | ✅ | 原始 base64 |
 | `scale` | number | ✅ | 缩放比例 0.01~1.0 |
 
-### ⚙️ `get_apis` —— 查看配置
+### ⚙️ `get_apis` — 查看配置
 
-列出当前所有可用的视觉 API 配置。
+列出当前供应商信息和所有可用供应商列表。
 
 ---
 
-## 视觉 API 配置
+## 🎯 Task Type 系统
 
-### 默认配置
+`observe` 和 `analyze_image` 支持 `task_type` 参数，自动优化图片压缩策略和追加专业提示词：
 
-lmvts 默认连接本地 `http://127.0.0.1:8080/v1`（llama.cpp）。不指定 `model` 时将使用服务端当前加载的模型。
+| task_type | 用途 | 压缩策略 | 多 tile | 提示词 |
+|-----------|------|---------|---------|--------|
+| `auto` ⭐ | 根据 prompt 自动推断 | 智能判断 | ✅ | — |
+| `general` | 通用全面分析 | 普通 | ✅ | — |
+| `ocr` | 文字提取、OCR | **3072px 高清** | ❌ | 逐字提取，保留结构 |
+| `ui` | 界面布局分析 | **3072px 高清** | ✅ | 描述组件层次和空间关系 |
+| `debug` | 错误/日志调试 | **3072px 高清** | ✅ | 提取错误信息，分析故障点 |
+| `describe` | 简洁描述 | 普通 | ✅ | 简短概括 |
 
-### 自定义 API
+不传 `task_type` 时行为与旧版完全一致。
 
-通过环境变量配置任意 OpenAI 兼容 API：
+---
 
-```bash
-claude mcp add lmvts --scope user ^
-  -e LMVTS_VISION_CONFIGS='[{"name":"openai","baseUrl":"https://api.openai.com/v1","apiKey":"sk-xxx","model":"gpt-4o"}]' ^
-  -- node /path/to/lmvts/dist/index.js
+## 🖼️ 智能图片处理
+
+基于 **sharp** 的专业图片处理管线：
+
+```
+输入 → 加载 → 格式校验 → 分辨率检查 → 自动压缩 → 编码 Data URI
+                                              ↓
+                                        （可选）长图裁剪 → 多 tile
 ```
 
-**配置字段：**
-
-| 字段 | 必填 | 说明 |
-|------|------|------|
-| `name` | ✅ | 配置名称（供 `config_name` 选择） |
-| `baseUrl` | ✅ | API 地址（如 `https://api.openai.com/v1`） |
-| `model` | ❌ | 模型名。**不填 = 使用服务端默认模型**，方便本地切换 |
-| `apiKey` | ❌ | API Key（本地服务可省略） |
-| `maxTokens` | ❌ | 最大 token（默认 4096） |
-| `timeoutMs` | ❌ | 超时毫秒（默认 120000） |
-
-**多配置示例：**
-
-```json
-[
-  {"name": "openai", "baseUrl": "https://api.openai.com/v1", "apiKey": "sk-xxx", "model": "gpt-4o"},
-  {"name": "local", "baseUrl": "http://127.0.0.1:8080/v1"},
-  {"name": "ollama", "baseUrl": "http://localhost:11434/v1", "model": "llava"}
-]
-```
+| 功能 | 说明 |
+|------|------|
+| **多格式输入** | base64、Data URI、本地文件、HTTP(S) URL |
+| **格式支持** | JPEG / PNG / WebP / GIF |
+| **自动压缩** | >2MB 图片自动压缩至 2048px（文本模式 3072px） |
+| **长图裁剪** | 大图/长图按阅读方向拆分为多 tile + 全图概览 |
+| **SSRF 防护** | DNS 解析 → IP 校验，拒绝内网/私有地址 |
+| **LRU 缓存** | 相同图片重复处理直接命中缓存（50 条） |
+| **回退机制** | sharp 不可用时自动回退 pngjs |
 
 ---
 
-## Resources（内置资源）
-
-通过 MCP Resources 协议提供截图历史和配置查询：
-
-| URI | 内容 |
-|-----|------|
-| `lmvts://configs` | 当前 API 配置 JSON |
-| `lmvts://screenshots/latest` | 最近截图元数据 |
-| `lmvts://screenshots/history` | 会话内截图历史 |
-| `lmvts://screenshots/{id}` | 指定 ID 的截图信息 |
-
----
-
-## 工作流示例
+## 💡 工作流示例
 
 ### 调试代码
 
 ```
-用户: "帮我看看终端里的报错"
-Claude: → observe({ prompt: "终端中的错误信息和行号", target: "终端" })
-       → "TypeError: Cannot read property 'x' of undefined at line 42"
-用户: "哦，明白了"
+你: "帮我看看终端里的报错"
+AI: → observe({ prompt: "提取错误信息", target: "终端", task_type: "debug" })
+   → "TypeError: Cannot read property 'x' of undefined at line 42"
+你: "哦，明白了"
 ```
 
-### 验证界面修改
+### 验证界面修改（搭配 /visual-verify skill）
 
 ```
-用户: "把我刚才改的页面截个图"
-Claude: → screenshot({ mode: "fullscreen", scale: 0.5 })
-       → analyze_image({ image_base64: "...", prompt: "页面布局是否正确？" })
-       → "按钮位置正确，标题显示正常，间距略大"
+你: "把登录按钮改成蓝色"
+AI: → 修改 CSS 代码...
+   → observe({ prompt: "登录按钮颜色和位置是否正确？", task_type: "ui" })
+   → "按钮已变为蓝色，位置正常，但旁边间距偏大"
+AI: → 继续调整间距...
+   → observe({ prompt: "间距是否已修复？", task_type: "ui" })
+   → "间距已修复，整体布局正确"
 ```
 
-### 对比前后变化
+### 多步对比分析
 
 ```
-用户: "点一下登录按钮，看看弹窗对不对"
-Claude: → screenshot({ mode: "region", region: { x: 500, y: 300, width: 400, height: 300 } })
-       → analyze_image({ image_base64: "...", prompt: "弹窗内容是什么？" })
+# 改前截屏
+screenshot({ mode: "fullscreen", scale: 0.5 })
+→ 保存 base64_A
+
+# 执行改动...
+
+# 改后截屏
+screenshot({ mode: "fullscreen", scale: 0.5 })
+→ 保存 base64_B
+
+# 分别分析
+analyze_image({ image_base64: base64_A, prompt: "改前布局", task_type: "ui" })
+analyze_image({ image_base64: base64_B, prompt: "改后布局，列出与改前的差异", task_type: "ui" })
+```
+
+### 窗口区域精细分析
+
+```
+# 只关注屏幕某区域——节省 token 且聚焦目标
+screenshot({ mode: "region", region: { x: 100, y: 200, width: 600, height: 400 } })
+→ analyze_image({ image_base64: "...", prompt: "这个弹窗有什么选项？" })
 ```
 
 ---
 
-## 项目结构
+## 🤖 Claude Code 集成
+
+### 自动 Skill 安装
+
+`npm install` 会自动通过 `postinstall` 脚本安装以下内容：
+
+| 技能 | 命令 | 用途 |
+|------|------|------|
+| **lmvts-mcp** | `/lmvts-mcp` | lmvts 功能使用指南，自动触发规则 |
+| **visual-verify** | `/visual-verify` | UI 改动后自动截图验证工作流 |
+
+如果未生效，可手动运行：`npm run setup`
+
+### 配置视觉 API
+
+通过环境变量传递供应商配置：
+
+```bash
+claude mcp add lmvts --scope user \
+  -e VISION_PROVIDER=openai \
+  -e OPENAI_API_KEY=sk-xxx \
+  -- node /path/to/lmvts/dist/index.js
+```
+
+或使用 JSON 配置：
+```bash
+claude mcp add lmvts --scope user \
+  -e LMVTS_VISION_CONFIGS='[{"name":"gpt4","baseUrl":"https://api.openai.com/v1","apiKey":"sk-xxx","model":"gpt-4o"}]' \
+  -- node /path/to/lmvts/dist/index.js
+```
+
+---
+
+## 🌐 传输方式
+
+| 特性 | stdio（默认） | HTTP |
+|------|:-------------:|:----:|
+| 启动命令 | `node dist/index.js` | `node dist/index.js --http` |
+| 端口 | — | 3100（`--port` 调整） |
+| 协议 | 标准输入/输出 | StreamableHTTP |
+| 适用场景 | 桌面 MCP 客户端 | 远程部署、Web 应用 |
+| 典型客户端 | Claude Code / Continue.dev / Cline | 自定义 Web 客户端 |
+| 安全性 | 本地进程，无需鉴权 | 需自行管理网络访问 |
+
+---
+
+## 📦 Resources
+
+| URI | 内容 |
+|-----|------|
+| `lmvts://configs` | 当前 API 配置 JSON |
+| `lmvts://providers` | 所有可用供应商列表 |
+| `lmvts://screenshots/latest` | 最近截图元数据 |
+| `lmvts://screenshots/history` | 截图历史记录 |
+| `lmvts://screenshots/{id}` | 指定 ID 的截图信息 |
+
+---
+
+## 📁 项目结构
 
 ```
 lmvts/
 ├── package.json
 ├── tsconfig.json
 ├── README.md
-├── skill/
-│   ├── SKILL.md              # Claude Code Skill（/lmvts-mcp 命令）
-│   └── lmvts.md              # 自动触发规则文件
+├── skill/                         # Claude Code 技能
+│   ├── SKILL.md                   #   lmvts-mcp 技能主文件
+│   ├── visual-verify/             #   visual-verify 技能
+│   │   └── SKILL.md
+│   └── lmvts.md                   #   自动触发规则
 ├── scripts/
-│   └── install-skill.mjs     # postinstall 安装脚本
+│   └── install-skill.mjs          # postinstall 技能安装脚本
 ├── src/
-│   ├── index.ts              # MCP Server 主入口（工具 + Resources）
+│   ├── index.ts                   # MCP Server 主入口
 │   └── lib/
-│       ├── screenshot.ts     # 跨平台截图实现
-│       ├── vision.ts         # OpenAI 兼容视觉 API 封装
-│       └── history.ts        # 截图历史管理
-└── dist/                     # 编译输出
+│       ├── vision.ts              # 多供应商视觉 API 抽象层（14 家预设）
+│       ├── image.ts               # 智能图片处理（sharp）
+│       ├── screenshot.ts          # 跨平台截图（Win/Mac/Linux）
+│       ├── task.ts                # Task Type 系统
+│       ├── logger.ts              # 日志系统（stderr + 文件）
+│       ├── retry.ts               # 重试机制（指数退避）
+│       ├── helpers.ts             # 工具函数
+│       └── history.ts             # 截图历史管理
+└── dist/                          # 编译输出
 ```
 
-## 传输方式对比
+---
 
-| 特性 | stdio | HTTP |
-|------|-------|------|
-| 启动命令 | `node dist/index.js` | `node dist/index.js --http` |
-| 端口 | — | 3100（可通过 `--port` 修改） |
-| 协议 | 标准输入/输出 | StreamableHTTP |
-| 适用场景 | 桌面 MCP 客户端 | 远程部署、Web 应用 |
-| 典型客户端 | Claude Code、Continue.dev、VS Code、Cline | 自定义 Web 客户端、跨网络访问 |
-| 安全性 | 本地进程，无需鉴权 | 需要自行管理网络访问控制 |
-
-## 平台支持
+## 🖥 平台支持
 
 | 功能 | Windows | macOS | Linux |
 |------|---------|-------|-------|
@@ -336,28 +440,57 @@ lmvts/
 | 窗口列表 | ✅ Win32 API | ✅ osascript | ✅ wmctrl |
 | 区域截图 | ✅ 全屏 + 裁剪 | ✅ 全屏 + 裁剪 | ✅ 全屏 + 裁剪 |
 
-## 开发
+---
 
-```bash
-# 开发模式（自动重编译）
-npm run dev
+## 🔧 技术细节
 
-# 构建
-npm run build
+### 架构
+- **截图**：Windows → PowerShell + .NET `System.Drawing` / `PrintWindow`；macOS → `screencapture`；Linux → `import`/`scrot`
+- **图片处理**：sharp（主力，支持 JPEG/PNG/WebP/GIF）+ pngjs（回退）
+- **通信**：MCP stdio 协议（默认）或 StreamableHTTP（`--http` 参数）
+- **临时文件**：截图保存在系统临时目录 `os.tmpdir()`，进程退出时自动清理
 
-# 测试 MCP Server
-node dist/index.js
+### 配置优先级
 ```
+LMVTS_VISION_CONFIGS (JSON)  >  VISION_PROVIDER (供应商预设)  >  默认 local-llama
+```
+
+### 调试
+```bash
+# 开启 debug 日志
+export LMVTS_DEBUG=1
+# 日志文件位置：~/.lmvts/lmvts-YYYY-MM-DD.log
+
+# 手动安装 skill
+npm run setup
+```
+
+### 安全
+- 图片不暴露给 AI 模型本身，只发给配置的视觉 API
+- 远程图片下载有 SSRF 防护（拒绝内网地址）
+- 错误消息中 API Key 自动脱敏
+- 重试机制不对 4xx 错误重试（429/408 除外）
 
 ---
 
-## 技术细节
+## ❓ 常见问题
 
-- **截图**：Windows 使用 PowerShell + .NET `System.Drawing` / `PrintWindow`；macOS 使用 `screencapture`；Linux 使用 `import`/`scrot`
-- **图片缩放**：基于 `pngjs` 最近邻插值，纯 JS 实现，无需额外系统依赖
-- **通信**：通过 MCP stdio 传输协议与 Claude Code 双向通信
-- **临时文件**：截图保存在系统临时目录，进程退出时自动清理
-- **历史管理**：保留最近 100 条记录，base64 数据仅保留最近 3 条以节省内存
+**Q: 启动后工具调用失败？**
+A: 检查视觉 API 是否可用，运行 `get_apis` 查看配置状态。默认使用本地 `localhost:8080`（llama.cpp）。
+
+**Q: 如何更换视觉 API？**
+A: 设置 `VISION_PROVIDER` + 对应 API Key 即可，无需重启 MCP 服务。
+
+**Q: 截图尺寸太大，token 消耗高？**
+A: 使用 `scale` 参数缩小截图，如 `scale: 0.3` 可减少约 90% 体积。或先用 `resize_image` 缩放。
+
+**Q: 支持哪些 MCP 客户端？**
+A: 所有支持 MCP 协议的客户端均可使用。stdio 模式下通过标准输入输出通信，HTTP 模式下通过 REST API 通信。
+
+**Q: 如何配置多个 API Key？**
+A: 同时设置所有需要的环境变量，用 `VISION_PROVIDER` 切换当前使用的供应商。
+
+---
 
 ## 许可
 
