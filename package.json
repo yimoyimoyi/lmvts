@@ -1,0 +1,30 @@
+{
+  "name": "lmvts",
+  "version": "0.2.0",
+  "description": "LLM Visual Tool Server - MCP server for screenshot capture and external vision API analysis",
+  "type": "module",
+  "bin": {
+    "lmvts": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsc --watch",
+    "start": "node dist/index.js",
+    "prepublishOnly": "npm run build"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^3.24.1"
+  },
+  "optionalDependencies": {
+    "pngjs": "^7.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

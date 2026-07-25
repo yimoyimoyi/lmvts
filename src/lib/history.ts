@@ -1,0 +1,96 @@
+/**
+ * 截图历史管理模块
+ *
+ * 追踪本次会话中的所有截图记录，支持：
+ * - 自动记录每次截图
+ * - 按 ID 或时间查询
+ * - 资源协议查询（供 MCP Resources 使用）
+ */
+
+export interface HistoryEntry {
+  /** 唯一标识（如 shot-1） */
+  id: string;
+  /** 截图时间戳（ms） */
+  timestamp: number;
+  /** 截图文件路径 */
+  filePath: string;
+  /** 图片宽度 */
+  width: number;
+  /** 图片高度 */
+  height: number;
+  /** 截图模式 */
+  mode: string;
+  /** 截取区域 */
+  bounds: { x: number; y: number; width: number; height: number };
+  /** 图片 base64（仅保留最近 3 条，供链式工具使用） */
+  base64?: string;
+}
+
+class ScreenshotHistoryManager {
+  private entries: HistoryEntry[] = [];
+  private maxEntries = 100;
+  private base64KeepCount = 3;
+  private counter = 0;
+
+  /**
+   * 添加一条截图记录
+   */
+  add(entry: Omit<HistoryEntry, 'id' | 'timestamp'>): HistoryEntry {
+    const full: HistoryEntry = {
+      ...entry,
+      id: `shot-${++this.counter}`,
+      timestamp: Date.now(),
+    };
+
+    // 只保留最近 N 条的 base64，节省内存
+    if (this.entries.length >= this.base64KeepCount) {
+      const toTrim = this.entries[this.base64KeepCount - 1];
+      if (toTrim) delete toTrim.base64;
+    }
+
+    this.entries.unshift(full);
+    if (this.entries.length > this.maxEntries) {
+      this.entries = this.entries.slice(0, this.maxEntries);
+    }
+    return full;
+  }
+
+  /**
+   * 获取最近一次截图
+   */
+  getLatest(): HistoryEntry | undefined {
+    return this.entries[0];
+  }
+
+  /**
+   * 获取全部截图历史
+   */
+  getAll(): HistoryEntry[] {
+    return [...this.entries];
+  }
+
+  /**
+   * 按 ID 查找截图
+   */
+  get(id: string): HistoryEntry | undefined {
+    return this.entries.find((e) => e.id === id);
+  }
+
+  /**
+   * 获取总条数
+   */
+  get count(): number {
+    return this.entries.length;
+  }
+
+  /**
+   * 清空历史
+   */
+  clear(): void {
+    this.entries = [];
+    this.counter = 0;
+  }
+}
+
+/** 全局单例 */
+export const history = new ScreenshotHistoryManager();
