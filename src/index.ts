@@ -1,29 +1,25 @@
 #!/usr/bin/env node
 
 /**
- * lmvts —— LLM Visual Tool Server
+ * lmvts —— LLM Visual Tool Server v0.4.0
  *
- * 通用 MCP Server，兼容任意 MCP 客户端（Claude Code、Continue.dev、VS Code 等）。
+ * 通用 MCP Server，支持多供应商视觉 API、智能图片处理、Task Type 系统。
  *
  * 传输方式：
- *   - stdio（默认）：标准输入/输出，适合 Claude Code、Continue.dev 等
- *   - http（--port 参数）：HTTP + StreamableHTTP，适合远程部署、Web 客户端
+ *   - stdio（默认）：标准输入/输出
+ *   - HTTP（--http 参数）：StreamableHTTP
  *
- * 提供能力：
- *   1. screenshot     —— 截取屏幕（全屏 / 窗口 / 区域 / 列出窗口）
- *   2. analyze_image  —— 将图片发送给外部视觉 API，返回纯文本分析
- *   3. resize_image   —— 缩放图片节省 token
- *   4. observe        —— 截图+分析一步到位
- *   5. get_apis       —— 查看可用 API 配置
- *
- * 关键设计：图片只发给外部 API，不暴露给 LLM。
+ * 提供工具：
+ *   screenshot, analyze_image, resize_image, observe, get_apis
  *
  * Resources:
- *   lmvts://configs              — 当前 API 配置列表
- *   lmvts://screenshots/latest   — 最近截图元数据
- *   lmvts://screenshots/history  — 截图历史列表
- *   lmvts://screenshots/{id}     — 指定 ID 的截图信息
+ *   lmvts://configs, lmvts://screenshots/{latest,history,id}
+ *   lmvts://providers
  */
+
+// 第一件事：重定向 console 到 stderr，不污染 MCP stdout
+import { redirectConsole, logger } from "./lib/logger.js";
+redirectConsole();
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -47,241 +43,146 @@ import {
   getImageSize,
   CaptureResult,
 } from "./lib/screenshot.js";
+import { prepareImage, bufferToDataUri, type PreparedImage } from "./lib/image.js";
 import {
-  analyzeImage,
-  getConfigs,
-  VisionResponse,
+  resolveConfig,
+  analyzeImageWithRetry,
+  getAvailableProviders,
+  getCurrentConfigInfo,
+  type VisionClient,
 } from "./lib/vision.js";
 import { history } from "./lib/history.js";
+import { sanitizeError } from "./lib/retry.js";
+import {
+  resolveTaskType,
+  shouldPreferText,
+  shouldDisableCrop,
+  buildFullPrompt,
+  BASE_VISION_PROMPT,
+  type TaskType,
+} from "./lib/task.js";
 
-// ──────────── Zod 校验 Schema ────────────
+const SERVER_VERSION = "0.4.0";
+
+// ──── Zod Schema ────
 
 const ScreenshotArgs = z.object({
-  mode: z
-    .enum(["fullscreen", "window", "list", "region"])
-    .default("fullscreen")
-    .describe(
-      "截图模式：fullscreen=全屏, window=指定窗口（需 windowId）, region=区域（需 x/y/width/height）, list=仅列出窗口"
-    ),
-  windowId: z
-    .string()
-    .optional()
-    .describe("窗口模式下的窗口 id（由 mode=list 返回）"),
-  region: z
-    .object({
-      x: z.number().describe("起始 X 坐标"),
-      y: z.number().describe("起始 Y 坐标"),
-      width: z.number().positive().describe("区域宽度"),
-      height: z.number().positive().describe("区域高度"),
-    })
-    .optional()
-    .describe("区域截图的坐标范围（仅 mode=region 时需要）"),
-  scale: z
-    .number()
-    .min(0.1)
-    .max(1.0)
-    .optional()
-    .describe("缩放比例（0.1~1.0），缩小图片可减少 API token 消耗"),
+  mode: z.enum(["fullscreen", "window", "list", "region"]).default("fullscreen"),
+  windowId: z.string().optional(),
+  region: z.object({
+    x: z.number(), y: z.number(),
+    width: z.number().positive(), height: z.number().positive(),
+  }).optional(),
+  scale: z.number().min(0.1).max(1.0).optional(),
 });
 
 const AnalyzeImageArgs = z.object({
-  image_base64: z
-    .string()
-    .min(1, "image_base64 不能为空——请先调用 screenshot 获取截图数据")
-    .describe("图片的 base64 编码（PNG 格式），由 screenshot 工具返回"),
-  prompt: z
-    .string()
-    .min(1, "prompt 不能为空")
-    .describe("自由指定分析指令，告诉视觉 API 需要分析什么"),
-  config_name: z
-    .string()
-    .optional()
-    .describe("使用的 API 配置名（为空则使用默认配置，可用 get_apis 查看）"),
+  image_base64: z.string().min(1, "请提供 image_base64（截图数据或图片 Data URI）").describe("PNG base64 或 Data URI"),
+  prompt: z.string().min(1, "prompt 不能为空"),
+  config_name: z.string().optional(),
+  task_type: z.enum(["auto", "general", "ocr", "ui", "debug", "describe"]).optional()
+    .describe("任务类型：auto=自动推断, ocr=文字提取, ui=界面分析, debug=错误调试, describe=简洁描述, general=通用分析"),
 });
 
 const ResizeImageArgs = z.object({
   image_base64: z.string().min(1, "image_base64 不能为空"),
-  scale: z
-    .number()
-    .min(0.01)
-    .max(1.0)
-    .describe("缩放比例（0.01~1.0），如 0.5 表示缩小到 50%"),
+  scale: z.number().min(0.01).max(1.0),
 });
 
 const ObserveArgs = z.object({
-  prompt: z
-    .string()
-    .min(1, "prompt 不能为空")
-    .describe("分析指令，告诉视觉 API 需要关注什么"),
-  target: z
-    .string()
-    .optional()
-    .default("screen")
-    .describe(
-      "观察目标。不填或填 screen = 全屏；填窗口标题关键词 = 自动找到该窗口并截图分析，如 \"VS Code\"、\"Chrome\""
-    ),
-  config_name: z
-    .string()
-    .optional()
-    .describe("使用的 API 配置名（为空则使用默认配置）"),
-  scale: z
-    .number()
-    .min(0.1)
-    .max(1.0)
-    .optional()
-    .default(0.5)
-    .describe("截图缩放比例（0.1~1.0），默认 0.5 以节省 token"),
+  prompt: z.string().min(1, "prompt 不能为空"),
+  target: z.string().optional().default("screen")
+    .describe("观察目标。screen=全屏，或窗口标题关键词如 'VS Code'"),
+  config_name: z.string().optional(),
+  scale: z.number().min(0.1).max(1.0).optional().default(0.5),
+  task_type: z.enum(["auto", "general", "ocr", "ui", "debug", "describe"]).optional()
+    .describe("任务类型：auto=自动推断, ocr=文字提取, ui=界面分析, debug=错误调试, describe=简洁描述"),
 });
 
-// ──────────── 创建 MCP Server ────────────
+const GetApisArgs = z.object({});
+
+// ──── 创建 MCP Server ────
 
 const server = new Server(
-  {
-    name: "lmvts",
-    version: "0.3.0",
-    description: "LLM Visual Tool Server —— 截图 + 外部视觉 API 分析",
-  },
-  {
-    capabilities: {
-      tools: {},
-      resources: {},
-    },
-  }
+  { name: "lmvts", version: SERVER_VERSION, description: "LLM Visual Tool Server —— 截图 + 多供应商视觉 API 分析" },
+  { capabilities: { tools: {}, resources: {} } }
 );
 
-// ──────────── 工具定义 ────────────
+// ──── 工具定义 ────
 
 const TOOLS: Tool[] = [
   {
     name: "screenshot",
-    description:
-      "截取屏幕画面。支持全屏截图、列出可见窗口、截取指定窗口、以及区域截图。" +
-      "截图保存到临时目录，返回文件路径、尺寸、base64 数据。" +
-      "数据仅供后续 analyze_image 调用，不会直接暴露给 Claude。",
+    description: "截取屏幕画面。支持全屏、窗口、区域和列出窗口。返回 base64 / Data URI 供 analyze_image 使用。",
     inputSchema: {
       type: "object",
       properties: {
-        mode: {
-          type: "string",
-          enum: ["fullscreen", "window", "list", "region"],
-          description:
-            "截图模式：fullscreen=全屏, window=指定窗口（需 windowId）, region=区域（需 x/y/width/height）, list=仅列出窗口",
-        },
-        windowId: {
-          type: "string",
-          description: "窗口模式下的窗口 id（由 mode=list 返回）",
-        },
+        mode: { type: "string", enum: ["fullscreen", "window", "list", "region"] },
+        windowId: { type: "string" },
         region: {
-          type: "object",
-          properties: {
-            x: { type: "number", description: "起始 X 坐标" },
-            y: { type: "number", description: "起始 Y 坐标" },
-            width: { type: "number", description: "区域宽度" },
-            height: { type: "number", description: "区域高度" },
-          },
-          required: ["x", "y", "width", "height"],
-          description: "区域截图的坐标范围（仅 mode=region 时需要）",
+          type: "object", properties: {
+            x: { type: "number" }, y: { type: "number" },
+            width: { type: "number" }, height: { type: "number" },
+          }, required: ["x", "y", "width", "height"],
         },
-        scale: {
-          type: "number",
-          description:
-            "缩放比例（0.1~1.0），缩小图片可减少 API token 消耗",
-        },
+        scale: { type: "number" },
       },
       required: ["mode"],
     },
   },
   {
     name: "analyze_image",
-    description:
-      "将图片发送给外部视觉 API 进行分析，返回纯文本结果。" +
-      "你可以自由指定 prompt 来告诉 API 需要分析什么（例如：界面有什么问题？文字内容是什么？有哪些可见元素？）。" +
-      "图片不会暴露给 Claude，你只会收到 API 返回的文字描述。",
+    description: "将图片发送给视觉 API 分析，返回纯文本。支持 base64、Data URI、本地文件路径、远程 URL。",
     inputSchema: {
       type: "object",
       properties: {
-        image_base64: {
-          type: "string",
-          description: "图片的 base64 编码（PNG 格式），通常由 screenshot 工具返回",
-        },
-        prompt: {
-          type: "string",
-          description: "自由指定分析指令，告诉视觉 API 需要分析什么",
-        },
-        config_name: {
-          type: "string",
-          description:
-            "使用的 API 配置名（可选，为空则使用默认配置）。可用配置可通过 get_apis 查看",
-        },
+        image_base64: { type: "string", description: "图片数据（base64、Data URI、文件路径或 URL）" },
+        prompt: { type: "string", description: "分析指令" },
+        config_name: { type: "string", description: "API 配置名（可选）" },
+        task_type: { type: "string", enum: ["auto", "general", "ocr", "ui", "debug", "describe"],
+          description: "任务类型（可选）" },
       },
       required: ["image_base64", "prompt"],
     },
   },
   {
     name: "resize_image",
-    description:
-      "缩放图片，减小 base64 体积以节省 API token 消耗。" +
-      "适合在 analyze_image 之前使用，特别是高分辨率截图。",
+    description: "缩放图片 base64，减少 API token 消耗。",
     inputSchema: {
       type: "object",
       properties: {
-        image_base64: {
-          type: "string",
-          description: "原始图片的 base64 编码",
-        },
-        scale: {
-          type: "number",
-          description: "缩放比例（0.01~1.0），如 0.5 表示缩小到 50%",
-        },
+        image_base64: { type: "string", description: "原始 base64" },
+        scale: { type: "number", description: "缩放比例 0.01~1.0" },
       },
       required: ["image_base64", "scale"],
     },
   },
   {
     name: "observe",
-    description:
-      "【一步到位】指定 prompt + 目标窗口（或全屏），自动截图→分析→返回结果。" +
-      "无需手动分两步调用 screenshot + analyze_image。例如：observe({ prompt: \"代码有什么错误？\", target: \"VS Code\" })",
+    description: "【一步到位】指定 prompt + 目标窗口，自动截图→分析→返回结果。支持 task_type 优化分析质量。",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: {
-          type: "string",
-          description: "分析指令，告诉视觉 API 需要关注什么",
-        },
-        target: {
-          type: "string",
-          description:
-            "观察目标。不填或填 screen = 全屏；填窗口标题关键词 = 自动找到该窗口",
-        },
-        config_name: {
-          type: "string",
-          description: "使用的 API 配置名（为空则使用默认配置）",
-        },
-        scale: {
-          type: "number",
-          description: "截图缩放比例（0.1~1.0），默认 0.5 以节省 token",
-        },
+        prompt: { type: "string", description: "分析指令" },
+        target: { type: "string", description: "screen 或窗口标题关键词" },
+        config_name: { type: "string", description: "API 配置名" },
+        scale: { type: "number", description: "截图缩放比例" },
+        task_type: { type: "string", enum: ["auto", "general", "ocr", "ui", "debug", "describe"],
+          description: "任务类型" },
       },
       required: ["prompt"],
     },
   },
   {
     name: "get_apis",
-    description:
-      "列出当前可用的视觉 API 配置（名称、baseUrl、model），供选择使用",
-    inputSchema: {
-      type: "object",
-      properties: {},
-    },
+    description: "查看当前视觉 API 配置和可用供应商列表。",
+    inputSchema: { type: "object", properties: {} },
   },
 ];
 
-// ──────────── Tools 请求处理 ────────────
+// ──── Tool 请求处理 ────
 
-server.setRequestHandler(ListToolsRequestSchema, async () => {
-  return { tools: TOOLS };
-});
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: TOOLS }));
 
 server.setRequestHandler(CallToolRequestSchema, async (request) => {
   const name = request.params.name;
@@ -289,253 +190,132 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
 
   try {
     switch (name) {
-      case "screenshot":
-        return await handleScreenshot(rawArgs);
-      case "analyze_image":
-        return await handleAnalyzeImage(rawArgs);
-      case "resize_image":
-        return await handleResizeImage(rawArgs);
-      case "observe":
-        return await handleObserve(rawArgs);
-      case "get_apis":
-        return handleGetApis();
-      default:
-        return {
-          content: [{ type: "text", text: `未知工具: ${name}` }],
-          isError: true,
-        };
+      case "screenshot": return await handleScreenshot(rawArgs);
+      case "analyze_image": return await handleAnalyzeImage(rawArgs);
+      case "resize_image": return await handleResizeImage(rawArgs);
+      case "observe": return await handleObserve(rawArgs);
+      case "get_apis": return handleGetApis();
+      default: return { content: [{ type: "text", text: `未知工具: ${name}` }], isError: true };
     }
   } catch (err: any) {
-    return {
-      content: [
-        {
-          type: "text",
-          text: `工具 ${name} 执行失败: ${err.message || String(err)}`,
-        },
-      ],
-      isError: true,
-    };
+    const msg = sanitizeError(err.message || String(err));
+    logger.error(`工具 ${name} 执行失败`, { error: msg });
+    return { content: [{ type: "text", text: `工具 ${name} 执行失败: ${msg}` }], isError: true };
   }
 });
 
-// ──────────── Resources 支持 ────────────
-
-const RESOURCES = [
-  {
-    uri: "lmvts://configs",
-    name: "视觉 API 配置列表",
-    description: "当前所有可用的视觉 API 配置（名称、模型、地址）",
-    mimeType: "application/json",
-  },
-  {
-    uri: "lmvts://screenshots/latest",
-    name: "最近截图",
-    description: "最近一次截图的元数据信息",
-    mimeType: "application/json",
-  },
-  {
-    uri: "lmvts://screenshots/history",
-    name: "截图历史",
-    description: "本次会话的所有截图历史记录",
-    mimeType: "application/json",
-  },
-];
+// ──── Resources ────
 
 server.setRequestHandler(ListResourcesRequestSchema, async () => {
-  // 动态添加历史中每条截图的资源
-  const dynamicResources = history.getAll().map((entry) => ({
-    uri: `lmvts://screenshots/${entry.id}`,
-    name: `截图 ${entry.id}`,
-    description: `${entry.mode} 模式截图 (${entry.width}×${entry.height}) —— ${new Date(entry.timestamp).toLocaleString()}`,
+  const dyn = history.getAll().map((e) => ({
+    uri: `lmvts://screenshots/${e.id}`,
+    name: `截图 ${e.id}`,
+    description: `${e.mode} ${e.width}×${e.height}`,
     mimeType: "application/json" as const,
   }));
-
-  return { resources: [...RESOURCES, ...dynamicResources] };
+  return {
+    resources: [
+      { uri: "lmvts://configs", name: "API 配置", description: "当前视觉 API 配置详情", mimeType: "application/json" },
+      { uri: "lmvts://providers", name: "供应商列表", description: "所有可用供应商", mimeType: "application/json" },
+      { uri: "lmvts://screenshots/latest", name: "最近截图", description: "最近截图元数据", mimeType: "application/json" },
+      { uri: "lmvts://screenshots/history", name: "截图历史", description: "截图历史列表", mimeType: "application/json" },
+      ...dyn,
+    ],
+  };
 });
 
 server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   const uri = request.params.uri;
 
-  // lmvts://configs
   if (uri === "lmvts://configs") {
-    const configs = getConfigs().map((c) => ({
-      name: c.name,
-      baseUrl: c.baseUrl,
-      model: c.model ?? null, // null = 使用服务端当前默认模型
-      hasApiKey: !!c.apiKey,
-      maxTokens: c.maxTokens,
-      timeoutMs: c.timeoutMs,
-    }));
-    return {
-      contents: [
-        {
-          uri,
-          mimeType: "application/json",
-          text: JSON.stringify(configs, null, 2),
-        },
-      ],
-    };
+    const info = getCurrentConfigInfo();
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(info, null, 2) }] };
   }
 
-  // lmvts://screenshots/latest
+  if (uri === "lmvts://providers") {
+    const providers = getAvailableProviders();
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(providers, null, 2) }] };
+  }
+
   if (uri === "lmvts://screenshots/latest") {
     const latest = history.getLatest();
-    if (!latest) {
-      return {
-        contents: [
-          {
-            uri,
-            mimeType: "application/json",
-            text: JSON.stringify({ message: "暂无截图记录" }),
-          },
-        ],
-      };
-    }
     return {
-      contents: [
-        {
-          uri,
-          mimeType: "application/json",
-          text: JSON.stringify(latest, null, 2),
-        },
-      ],
+      contents: [{
+        uri, mimeType: "application/json",
+        text: JSON.stringify(latest || { message: "暂无截图记录" }, null, 2),
+      }],
     };
   }
 
-  // lmvts://screenshots/history
   if (uri === "lmvts://screenshots/history") {
-    return {
-      contents: [
-        {
-          uri,
-          mimeType: "application/json",
-          text: JSON.stringify(history.getAll(), null, 2),
-        },
-      ],
-    };
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(history.getAll(), null, 2) }] };
   }
 
-  // lmvts://screenshots/{id}
-  const match = uri.match(/^lmvts:\/\/screenshots\/(shot-\d+)$/);
-  if (match) {
-    const entry = history.get(match[1]);
-    if (!entry) {
-      throw new Error(`未找到截图: ${match[1]}`);
-    }
-    return {
-      contents: [
-        {
-          uri,
-          mimeType: "application/json",
-          text: JSON.stringify(entry, null, 2),
-        },
-      ],
-    };
+  const m = uri.match(/^lmvts:\/\/screenshots\/(shot-\d+)$/);
+  if (m) {
+    const entry = history.get(m[1]);
+    if (!entry) throw new Error(`未找到截图: ${m[1]}`);
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(entry, null, 2) }] };
   }
 
   throw new Error(`未知资源: ${uri}`);
 });
 
-// ──────────── 工具实现 ────────────
+// ──── 工具实现 ────
 
 async function handleScreenshot(rawArgs: Record<string, any>) {
   const args = ScreenshotArgs.parse(rawArgs);
   const mode = args.mode;
 
-  // 仅列出窗口
   if (mode === "list") {
     const wins = await listWindows();
-    const text =
-      `找到 ${wins.length} 个可见窗口：\n\n` +
-      wins
-        .map(
-          (w, i) =>
-            `${i + 1}. [id=${w.id}] ${w.title} (${w.bounds.width}×${w.bounds.height})`
-        )
-        .join("\n");
-    return {
-      content: [{ type: "text", text }],
-    };
+    const text = `找到 ${wins.length} 个可见窗口：\n\n` +
+      wins.map((w, i) => `${i + 1}. [id=${w.id}] ${w.title} (${w.bounds.width}×${w.bounds.height})`).join("\n");
+    return { content: [{ type: "text", text }] };
   }
 
-  // 执行截图
   let result: CaptureResult;
   const scale = args.scale ?? 1.0;
 
   if (mode === "region" && args.region) {
-    // 区域模式：截全屏 → 裁剪指定区域 → 可选缩放
     const full = await capture({ mode: "fullscreen" });
     const fullBuf = Buffer.from(full.base64, "base64");
-    const cropped = await resizeAndCropPng(
-      fullBuf,
-      scale,
-      args.region.x,
-      args.region.y,
-      args.region.width,
-      args.region.height
-    );
+    const cropped = await resizeAndCropPng(fullBuf, scale, args.region.x, args.region.y, args.region.width, args.region.height);
     result = {
       filePath: full.filePath.replace(/\.png$/, "-region.png"),
       base64: cropped.toString("base64"),
       width: Math.round(args.region.width * scale),
       height: Math.round(args.region.height * scale),
-      bounds: {
-        x: args.region.x,
-        y: args.region.y,
-        width: Math.round(args.region.width * scale),
-        height: Math.round(args.region.height * scale),
-      },
+      bounds: { x: args.region.x, y: args.region.y, width: Math.round(args.region.width * scale), height: Math.round(args.region.height * scale) },
     };
   } else {
-    // 标准截图（fullscreen / window）
-    result = await capture({
-      mode: mode as "fullscreen" | "window",
-      windowId: args.windowId,
-    });
-
-    // 需要缩放
+    result = await capture({ mode: mode as "fullscreen" | "window", windowId: args.windowId });
     if (scale < 1.0) {
       const buf = Buffer.from(result.base64, "base64");
       const resized = await resizePng(buf, scale);
-      result = {
-        ...result,
-        base64: resized.toString("base64"),
-        width: Math.round(result.width * scale),
-        height: Math.round(result.height * scale),
-      };
+      result = { ...result, base64: resized.toString("base64"), width: Math.round(result.width * scale), height: Math.round(result.height * scale) };
     }
   }
 
-  // 记录历史
   const entry = history.add({
-    filePath: result.filePath,
-    width: result.width,
-    height: result.height,
-    bounds: result.bounds,
-    mode,
-    base64: result.base64,
+    filePath: result.filePath, width: result.width, height: result.height,
+    bounds: result.bounds, mode, base64: result.base64,
   });
 
-  const text =
-    `截图完成（${entry.id}）：\n` +
-    `- 文件路径: ${result.filePath}\n` +
-    `- 尺寸: ${result.width}×${result.height}\n` +
-    `- 历史编号: ${entry.id}\n` +
-    `- base64 长度: ${result.base64.length} 字符\n\n` +
-    `如需分析此截图，请使用 analyze_image 工具，传入 image_base64 参数。\n` +
-    `如需查看历史，可访问资源 lmvts://screenshots/history`;
+  const dataUri = bufferToDataUri(Buffer.from(result.base64, "base64"));
 
   return {
     content: [
-      { type: "text", text },
+      {
+        type: "text",
+        text: `截图完成（${entry.id}）：${result.width}×${result.height}，base64 ${result.base64.length} 字符\n` +
+          `如需分析用 analyze_image 传入 image_base64。\n也可用 Data URI：${dataUri.slice(0, 80)}...`,
+      },
       {
         type: "text",
         text: JSON.stringify({
-          file_path: result.filePath,
-          width: result.width,
-          height: result.height,
-          base64: result.base64,
-          history_id: entry.id,
+          file_path: result.filePath, width: result.width, height: result.height,
+          base64: result.base64, data_uri: dataUri, history_id: entry.id,
         }),
       },
     ],
@@ -544,25 +324,23 @@ async function handleScreenshot(rawArgs: Record<string, any>) {
 
 async function handleAnalyzeImage(rawArgs: Record<string, any>) {
   const args = AnalyzeImageArgs.parse(rawArgs);
+  const taskType = resolveTaskType(args.task_type as TaskType | undefined, args.prompt);
 
-  const result: VisionResponse = await analyzeImage({
-    imageBase64: args.image_base64,
-    prompt: args.prompt,
-    configName: args.config_name,
+  // 用 prepareImage 统一处理输入
+  const prepared = await prepareImage(args.image_base64, {
+    preferText: shouldPreferText(taskType, args.prompt),
+    maxTiles: shouldDisableCrop(taskType) ? 1 : 5,
   });
 
-  const usageText = result.usage
-    ? `\n[token 用量: prompt=${result.usage.promptTokens ?? "?"}, completion=${result.usage.completionTokens ?? "?"}, total=${result.usage.totalTokens ?? "?"}]`
-    : "";
+  const fullPrompt = buildFullPrompt(args.prompt, taskType, BASE_VISION_PROMPT);
 
-  const text =
-    `视觉 API 分析结果（配置: ${result.configName}, 模型: ${result.model}）：\n\n` +
-    result.content +
-    usageText;
+  const { client } = resolveConfig();
+  const content = await analyzeImageWithRetry(client, prepared.data, fullPrompt);
 
-  return {
-    content: [{ type: "text", text }],
-  };
+  const tokenInfo = ""; // token 信息后续可扩展
+
+  const text = `分析结果（供应商: ${client.name}, 模型: ${client.model}, 任务: ${taskType}）：\n\n${content}`;
+  return { content: [{ type: "text", text }] };
 }
 
 async function handleResizeImage(rawArgs: Record<string, any>) {
@@ -571,27 +349,17 @@ async function handleResizeImage(rawArgs: Record<string, any>) {
   const resized = await resizePng(buf, args.scale);
   const { width, height } = getImageSize(resized);
   const newBase64 = resized.toString("base64");
-
-  const text =
-    `图片缩放完成：\n` +
-    `- 缩放比例: ${args.scale}\n` +
-    `- 新尺寸: ${width}×${height}\n` +
-    `- 原 base64 长度: ${args.image_base64.length} 字符\n` +
-    `- 新 base64 长度: ${newBase64.length} 字符 (减少 ${Math.round((1 - newBase64.length / args.image_base64.length) * 100)}%)\n\n` +
-    `新 base64 已在下方返回，可直接用于 analyze_image。`;
+  const reduction = Math.round((1 - newBase64.length / args.image_base64.length) * 100);
 
   return {
     content: [
-      { type: "text", text },
       {
         type: "text",
-        text: JSON.stringify({
-          width,
-          height,
-          base64: newBase64,
-          original_length: args.image_base64.length,
-          new_length: newBase64.length,
-        }),
+        text: `缩放完成: ${width}×${height}，缩减 ${reduction}%（${args.image_base64.length} → ${newBase64.length} 字符）`,
+      },
+      {
+        type: "text",
+        text: JSON.stringify({ width, height, base64: newBase64, original_length: args.image_base64.length, new_length: newBase64.length }),
       },
     ],
   };
@@ -599,195 +367,146 @@ async function handleResizeImage(rawArgs: Record<string, any>) {
 
 async function handleObserve(rawArgs: Record<string, any>) {
   const args = ObserveArgs.parse(rawArgs);
-
-  // 1. 确定截图目标
-  let shotResult: CaptureResult;
+  const taskType = resolveTaskType(args.task_type as TaskType | undefined, args.prompt);
   const target = args.target?.toLowerCase().trim() || "screen";
 
+  // 截图
+  let shotResult: CaptureResult;
   if (target === "screen") {
-    // 全屏截图
     shotResult = await capture({ mode: "fullscreen" });
   } else {
-    // 按窗口标题关键词查找
     const wins = await listWindows();
     const match = wins.find((w) => w.title.toLowerCase().includes(target));
     if (!match) {
       throw new Error(
         `未找到标题包含 "${target}" 的窗口。可用窗口：\n` +
-          wins
-            .slice(0, 10)
-            .map((w) => `  [${w.id}] ${w.title}`)
-            .join("\n")
+        wins.slice(0, 10).map((w) => `  [${w.id}] ${w.title}`).join("\n")
       );
     }
     shotResult = await capture({ mode: "window", windowId: match.id });
   }
 
-  // 2. 缩放
+  // 缩放
   const scale = args.scale ?? 0.5;
-  let base64 = shotResult.base64;
+  let rawBase64 = shotResult.base64;
   if (scale < 1.0) {
-    const buf = Buffer.from(base64, "base64");
+    const buf = Buffer.from(rawBase64, "base64");
     const resized = await resizePng(buf, scale);
-    base64 = resized.toString("base64");
+    rawBase64 = resized.toString("base64");
   }
 
-  // 3. 分析
-  const visionResult: VisionResponse = await analyzeImage({
-    imageBase64: base64,
-    prompt: args.prompt,
-    configName: args.config_name,
+  const shotWidth = Math.round(shotResult.width * scale);
+  const shotHeight = Math.round(shotResult.height * scale);
+
+  // 用 prepareImage 处理（这里从 base64 构建 Data URI）
+  const dataUri = bufferToDataUri(Buffer.from(rawBase64, "base64"));
+  const prepared = await prepareImage(dataUri, {
+    preferText: shouldPreferText(taskType, args.prompt),
+    maxTiles: shouldDisableCrop(taskType) ? 1 : 5,
   });
 
-  // 4. 记录到历史
+  const fullPrompt = buildFullPrompt(args.prompt, taskType, BASE_VISION_PROMPT);
+
+  const { client } = resolveConfig();
+  const content = await analyzeImageWithRetry(client, prepared.data, fullPrompt);
+
+  // 记录历史
   history.add({
-    filePath: shotResult.filePath,
-    width: Math.round(shotResult.width * scale),
-    height: Math.round(shotResult.height * scale),
-    bounds: shotResult.bounds,
-    mode: target === "screen" ? "fullscreen" : "window",
-    base64,
+    filePath: shotResult.filePath, width: shotWidth, height: shotHeight,
+    bounds: shotResult.bounds, mode: target === "screen" ? "fullscreen" : "window",
+    base64: rawBase64,
   });
 
-  const usageText = visionResult.usage
-    ? `\n[token 用量: prompt=${visionResult.usage.promptTokens ?? "?"}, completion=${visionResult.usage.completionTokens ?? "?"}, total=${visionResult.usage.totalTokens ?? "?"}]`
-    : "";
-
-  const text =
-    `🔍 观察结果（目标: ${target === "screen" ? "全屏" : target}，模型: ${visionResult.model}）：\n\n` +
-    visionResult.content +
-    usageText;
-
-  return {
-    content: [{ type: "text", text }],
-  };
+  const text = `🔍 观察结果（目标: ${target === "screen" ? "全屏" : target}，供应商: ${client.name}, 模型: ${client.model}, 任务: ${taskType}）：\n\n${content}`;
+  return { content: [{ type: "text", text }] };
 }
 
 function handleGetApis() {
-  const configs = getConfigs();
-  const text =
-    `可用视觉 API 配置（共 ${configs.length} 个）：\n\n` +
-    configs
-      .map(
-        (c) =>
-          `- ${c.name}: baseUrl=${c.baseUrl}, model=${c.model || "auto（服务端当前模型）"}, apiKey=${c.apiKey ? "已设置" : "未设置"}`
-      )
-      .join("\n") +
-    `\n\n可通过环境变量 LMVTS_VISION_CONFIGS 添加自定义配置。\n` +
-    `也可通过资源 lmvts://configs 查看详细配置信息。`;
+  const info = getCurrentConfigInfo();
+  const providers = getAvailableProviders();
 
-  return {
-    content: [{ type: "text", text }],
-  };
+  const text =
+    `当前配置：\n` +
+    `- 供应商: ${info.provider}\n` +
+    `- 模型: ${info.model}\n` +
+    `- 端点: ${info.baseUrl}\n` +
+    `- API Key: ${info.hasKey ? "已设置 ✓" : "未设置"}\n\n` +
+    `所有可用供应商：\n` +
+    providers.map((p) => `  ${p.configured ? "✓" : "○"} ${p.id}: ${p.name}`).join("\n") +
+    `\n\n配置方式：\n` +
+    `  1. 设 VISION_PROVIDER=供应商名（如 zhipu、siliconflow、openai 等）\n` +
+    `  2. 设对应 API Key 环境变量\n` +
+    `  3. 或设 LMVTS_VISION_CONFIGS JSON 数组（旧方式兼容）`;
+
+  return { content: [{ type: "text", text }] };
 }
 
-// ──────────── 启动 Server ────────────
+// ──── 启动 Server ────
 
-/**
- * 解析命令行参数
- */
 function parseArgs() {
   const args = process.argv.slice(2);
-
-  // --http 或 --port 启用 HTTP 模式
   const useHttp = args.includes("--http") || args.includes("-H");
-  const portStr =
-    args.find((a) => a.startsWith("--port="))?.split("=")[1] ||
+  const portStr = args.find((a) => a.startsWith("--port="))?.split("=")[1] ||
     args.find((a) => a.startsWith("-p="))?.split("=")[1] ||
-    process.env.LMVTS_PORT ||
-    "3100";
+    process.env.LMVTS_PORT || "3100";
   const port = parseInt(portStr, 10);
-
-  // 允许跨域（HTTP 模式下）
   const allowedOrigin = args.find((a) => a.startsWith("--origin="))?.split("=")[1] || "*";
-
   return { useHttp, port, allowedOrigin };
 }
 
-/**
- * stdio 模式 —— 标准输入/输出
- * 适用于 Claude Code、Continue.dev 等桌面端 MCP 客户端
- */
 async function startStdio() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("[lmvts] MCP Server v0.3.0 (stdio) 已启动，等待连接...");
-  console.error(`[lmvts] 工具: screenshot, analyze_image, resize_image, observe, get_apis`);
-  console.error(`[lmvts] 资源: lmvts://configs, lmvts://screenshots/{latest,history,id}`);
+  logger.info(`MCP Server v${SERVER_VERSION} (stdio) 已启动`);
 }
 
-/**
- * HTTP 模式 —— 通过 HTTP + StreamableHTTP 协议通信
- * 适用于远程部署、Web 客户端、任意 MCP 兼容工具
- */
 async function startHttp(port: number, allowedOrigin: string) {
   const transport = new StreamableHTTPServerTransport({});
-
   const httpServer = http.createServer(async (req, res) => {
-    // CORS 头
     res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
-    // 预检请求
-    if (req.method === "OPTIONS") {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
-
+    if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
     try {
       await transport.handleRequest(req, res);
     } catch (err: any) {
-      // handleRequest 内部已处理错误，但以防万一
       if (!res.headersSent) {
         res.writeHead(500, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: err.message || "Internal Server Error" }));
       }
     }
   });
-
   await server.connect(transport);
   httpServer.listen(port, () => {
-    console.error(`[lmvts] MCP Server v0.3.0 (HTTP) 已启动`);
-    console.error(`[lmvts]   地址: http://localhost:${port}`);
-    console.error(`[lmvts]   协议: StreamableHTTP (MCP) — 任意 MCP 客户端均可连接`);
-    console.error(`[lmvts]   工具: screenshot, analyze_image, resize_image, observe, get_apis`);
-    console.error(`[lmvts]   资源: lmvts://configs, lmvts://screenshots/{latest,history,id}`);
+    logger.info(`MCP Server v${SERVER_VERSION} (HTTP) 已启动 → http://localhost:${port}`);
   });
-
-  // 优雅关闭
-  const shutdown = async () => {
-    await cleanupTemp();
-    await transport.close();
-    httpServer.close();
-    process.exit(0);
-  };
+  const shutdown = async () => { await cleanupTemp(); await transport.close(); httpServer.close(); process.exit(0); };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }
 
 async function main() {
   const { useHttp, port, allowedOrigin } = parseArgs();
-
   if (useHttp) {
     await startHttp(port, allowedOrigin);
   } else {
     await startStdio();
-
-    // stdio 模式下的进程退出处理
-    process.on("SIGINT", async () => {
-      await cleanupTemp();
-      process.exit(0);
-    });
-    process.on("SIGTERM", async () => {
-      await cleanupTemp();
-      process.exit(0);
-    });
+    process.on("SIGINT", async () => { await cleanupTemp(); process.exit(0); });
+    process.on("SIGTERM", async () => { await cleanupTemp(); process.exit(0); });
   }
 }
 
+// 全局异常
+process.on("uncaughtException", (err) => {
+  logger.error("未捕获异常", { error: err.message, stack: err.stack });
+  process.exit(1);
+});
+process.on("unhandledRejection", (reason) => {
+  logger.error("未处理 Promise 拒绝", { reason });
+  process.exit(1);
+});
+
 main().catch((err) => {
-  console.error("[lmvts] 致命错误:", err);
+  logger.error("启动失败", { error: err.message });
   process.exit(1);
 });

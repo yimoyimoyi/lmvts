@@ -507,7 +507,7 @@ export function getImageSize(png: Buffer): { width: number; height: number } {
 
 /**
  * 裁剪 PNG 图片
- * 优先使用 pngjs（可选依赖），否则抛出明确错误
+ * 优先使用 sharp（已安装），回退到 pngjs
  */
 export async function cropPng(
   png: Buffer,
@@ -516,11 +516,17 @@ export async function cropPng(
   w: number,
   h: number
 ): Promise<Buffer> {
-  // @ts-ignore - pngjs 为可选依赖，运行时动态加载
+  // 优先使用 sharp（更高效）
+  try {
+    const sharp = (await import("sharp")).default;
+    return await sharp(png).extract({ left: x, top: y, width: w, height: h }).toBuffer();
+  } catch {
+    // sharp 不可用时回退 pngjs
+  }
+
+  // @ts-ignore - pngjs 回退
   const { PNG } = await import("pngjs").catch(() => {
-    throw new Error(
-      "窗口截图需要 pngjs 依赖来裁剪图片，请运行: npm install pngjs"
-    );
+    throw new Error("图片裁剪需要 sharp 或 pngjs 依赖");
   });
   const img = PNG.sync.read(png);
   const out = new PNG({ width: w, height: h });
@@ -538,27 +544,37 @@ export async function cropPng(
 }
 
 /**
- * 缩放 PNG 图片（最近邻插值）
+ * 缩放 PNG 图片
  * @param png 原始 PNG Buffer
  * @param scale 缩放比例（0.01~1.0）
  */
 export async function resizePng(png: Buffer, scale: number): Promise<Buffer> {
-  // @ts-ignore - pngjs 为可选依赖
+  const srcSize = getImageSize(png);
+  const rW = Math.max(1, Math.round(srcSize.width * scale));
+  const rH = Math.max(1, Math.round(srcSize.height * scale));
+  if (rW === srcSize.width && rH === srcSize.height) return png;
+
+  // 优先使用 sharp（更高质量）
+  try {
+    const sharp = (await import("sharp")).default;
+    return await sharp(png).resize(rW, rH, { fit: "fill" }).toBuffer();
+  } catch {
+    // sharp 不可用时回退 pngjs
+  }
+
+  // @ts-ignore - pngjs 回退
   const { PNG } = await import("pngjs").catch(() => {
-    throw new Error("图片缩放需要 pngjs 依赖，请运行: npm install pngjs");
+    throw new Error("图片缩放需要 sharp 或 pngjs 依赖");
   });
   const img = PNG.sync.read(png);
-  const newW = Math.max(1, Math.round(img.width * scale));
-  const newH = Math.max(1, Math.round(img.height * scale));
-  if (newW === img.width && newH === img.height) return png; // 无需缩放
 
-  const out = new PNG({ width: newW, height: newH });
-  for (let dy = 0; dy < newH; dy++) {
-    for (let dx = 0; dx < newW; dx++) {
+  const out = new PNG({ width: rW, height: rH });
+  for (let dy = 0; dy < rH; dy++) {
+    for (let dx = 0; dx < rW; dx++) {
       const srcX = Math.min(Math.floor(dx / scale), img.width - 1);
       const srcY = Math.min(Math.floor(dy / scale), img.height - 1);
       const srcIdx = (srcY * img.width + srcX) << 2;
-      const dstIdx = (dy * newW + dx) << 2;
+      const dstIdx = (dy * rW + dx) << 2;
       out.data[dstIdx] = img.data[srcIdx];
       out.data[dstIdx + 1] = img.data[srcIdx + 1];
       out.data[dstIdx + 2] = img.data[srcIdx + 2];

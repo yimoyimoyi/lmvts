@@ -1,7 +1,7 @@
 {
   "name": "lmvts",
-  "version": "0.3.0",
-  "description": "LLM Visual Tool Server - MCP server for screenshot capture and external vision API analysis",
+  "version": "0.4.0",
+  "description": "LLM Visual Tool Server - Universal MCP server for screenshots + multi-provider vision API analysis (OpenAI, DeepSeek, GLM, Qwen, and more)",
   "type": "module",
   "bin": {
     "lmvts": "./dist/index.js"
@@ -21,6 +21,8 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "axios": "^1.18.1",
+    "sharp": "^0.35.3",
     "zod": "^3.24.1"
   },
   "optionalDependencies": {
