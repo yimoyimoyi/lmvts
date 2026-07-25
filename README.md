@@ -1,205 +1,246 @@
-# lmvts —— LLM Visual Tool Server
+<p align="center">
+  <img src="https://img.shields.io/badge/version-0.3.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
+  <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Platform">
+  <img src="https://img.shields.io/badge/MCP-Server-orange" alt="MCP Server">
+</p>
 
-> **截图 + 外部视觉 API 分析** 的 MCP Server，为 Claude Code 等 Agent 提供"通过外部视觉模型看世界"的能力。
+<h1 align="center">📷 lmvts</h1>
+<p align="center"><b>L</b>anguage <b>M</b>odel <b>V</b>isual <b>T</b>ool <b>S</b>erver</p>
+<p align="center"><i>让 Claude Code 通过外部视觉 API "看"到你的屏幕</i></p>
 
-## 核心理念
+---
+
+## 概述
+
+**lmvts** 是一个 MCP (Model Context Protocol) Server，为 Claude Code 等 AI Agent 提供屏幕截图和视觉分析能力。它解决了 LLM 的一个核心局限——**无法直接看到界面**。
+
+### 工作方式
 
 ```
-Claude (调度者) → screenshot → analyze_image → 外部视觉 API → 文字描述 → Claude 据此纠错/指导
+你: "帮我看看 VS Code 里有什么错误？"
+  │
+  ▼
+Claude → observe({ prompt: "代码错误？", target: "VS Code" })
+  │                           │
+  │    ┌──────────────────────┘
+  │    ▼
+  │   screenshot（截取 VS Code 窗口）
+  │    │
+  │    ▼
+  │   resize_image（缩放节省 token）
+  │    │
+  │    ▼
+  │   analyze_image → llama.cpp / OpenAI / 其他视觉 API
+  │    │
+  │    ▼
+  │   返回文字分析结果
+  │
+  ▼
+你: "哦，第42行少了个括号，马上改"
 ```
 
-- **截图**：截取屏幕（全屏 / 指定窗口 / 区域截图 / 列出窗口）
-- **分析**：将图片发送给任意 OpenAI 兼容的视觉 API，返回纯文本结果
-- **缩放**：截屏后可缩放图片，减少 API token 消耗
-- **图片只给外部 API，不给 Claude**：Claude 通过 API 返回的文字描述来理解画面
+### 关键设计
 
-## 安装
+| 原则 | 说明 |
+|------|------|
+| 🛡️ **图片不给 Claude** | 截图只发给外部视觉 API，Claude 只接收文字描述 |
+| 🔧 **API 无关** | 兼容任意 OpenAI 格式的视觉模型（llama.cpp、GPT-4o、Ollama 等） |
+| 🎯 **自由 prompt** | 分析指令由你决定，工具不预设模板 |
+| 🔄 **多配置切换** | 可同时配置多个视觉后端，随时切换 |
+
+---
+
+## 快速开始
+
+### 前置条件
+
+- **Node.js** >= 18
+- **视觉 API**（任选其一）：
+  - 本地 [llama.cpp](https://github.com/ggerganov/llama.cpp) 服务器（默认）
+  - OpenAI / DeepSeek / Ollama / 任意 OpenAI 兼容 API
+
+### 安装
 
 ```bash
-# 克隆项目后
+git clone https://github.com/YOUR_USERNAME/lmvts.git
 cd lmvts
 npm install
-npm run build
 ```
 
-## 配置
+`npm install` 会自动安装 Claude Code Skill（见下方说明）。
 
-### 视觉 API 配置
-
-默认自动探测本地 llama.cpp 服务（`http://127.0.0.1:8080/v1`）。
-
-如需使用其他 OpenAI 兼容 API（OpenAI、Ollama、vLLM 等），通过环境变量配置：
+### 注册 MCP 服务器到 Claude Code
 
 ```bash
-# Windows PowerShell
-$env:LMVTS_VISION_CONFIGS='[{"name":"openai","baseUrl":"https://api.openai.com/v1","apiKey":"sk-xxx","model":"gpt-4o","maxTokens":1024}]'
-
-# macOS/Linux
-export LMVTS_VISION_CONFIGS='[{"name":"openai","baseUrl":"https://api.openai.com/v1","apiKey":"sk-xxx","model":"gpt-4o"}]'
+# 全局注册（推荐——重启不丢失）
+claude mcp add lmvts --scope user -- node /绝对路径/to/lmvts/dist/index.js
 ```
 
-**配置字段**：
+验证连接：
+
+```bash
+claude mcp list
+
+# 输出示例：
+# lmvts: node /path/to/lmvts/dist/index.js - ✔ Connected
+```
+
+### Claude Code Skill 自动安装
+
+`npm install` 会自动通过 `postinstall` 脚本将 lmvts 的 **Skill** 和 **规则文件** 安装到 `~/.claude/` 中。安装后你可以在 Claude Code 中使用：
+
+- **`/lmvts-mcp`** 命令唤起技能指南
+- 所有 5 个 MCP 工具自动可用
+- 提及"截图""分析界面"时自动触发视觉分析
+
+> 如果安装后 skill 未生效，可手动运行：`npm run setup`
+
+---
+
+## 工具
+
+### 🔍 `observe` —— 一步到位观察
+
+**截图 + 分析一步完成，直接返回文字结果。** 最常用的工具。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `prompt` | string | ✅ | 分析指令 |
+| `target` | string | ❌ | 观察目标：`"screen"`（全屏）或窗口标题关键词 |
+| `scale` | number | ❌ | 缩放比例 0.1~1.0（默认 0.5） |
+| `config_name` | string | ❌ | 指定视觉 API 配置 |
+
+**示例：**
+
+```
+# 观察全屏
+observe({ prompt: "桌面有哪些窗口？" })
+
+# 观察指定窗口（自动按标题模糊匹配）
+observe({ prompt: "代码编译有错误吗？", target: "VS Code" })
+
+# 区域观察+精细控制
+observe({ prompt: "按钮位置", target: "Chrome", scale: 0.3 })
+```
+
+### 📸 `screenshot` —— 截图
+
+截图保存到临时目录，返回 base64 数据供后续分析。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `mode` | enum | ✅ | `fullscreen` / `window` / `region` / `list` |
+| `windowId` | string | ❌ | 窗口 ID（`mode=window` 时需要） |
+| `region` | object | ❌ | `{x, y, width, height}`（`mode=region` 时需要） |
+| `scale` | number | ❌ | 缩放比例 0.1~1.0 |
+
+### 🧠 `analyze_image` —— 视觉分析
+
+将截图的 base64 发给视觉 API 分析。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `image_base64` | string | ✅ | 截图 base64 数据 |
+| `prompt` | string | ✅ | 分析指令 |
+| `config_name` | string | ❌ | 视觉 API 配置名 |
+
+### 📏 `resize_image` —— 缩放图片
+
+高分辨率截图缩小后可减少 70%+ token 消耗。
+
+| 参数 | 类型 | 必填 | 说明 |
+|------|------|------|------|
+| `image_base64` | string | ✅ | 原始 base64 |
+| `scale` | number | ✅ | 缩放比例 0.01~1.0 |
+
+### ⚙️ `get_apis` —— 查看配置
+
+列出当前所有可用的视觉 API 配置。
+
+---
+
+## 视觉 API 配置
+
+### 默认配置
+
+lmvts 默认连接本地 `http://127.0.0.1:8080/v1`（llama.cpp）。不指定 `model` 时将使用服务端当前加载的模型。
+
+### 自定义 API
+
+通过环境变量配置任意 OpenAI 兼容 API：
+
+```bash
+claude mcp add lmvts --scope user ^
+  -e LMVTS_VISION_CONFIGS='[{"name":"openai","baseUrl":"https://api.openai.com/v1","apiKey":"sk-xxx","model":"gpt-4o"}]' ^
+  -- node /path/to/lmvts/dist/index.js
+```
+
+**配置字段：**
 
 | 字段 | 必填 | 说明 |
 |------|------|------|
-| `name` | ✅ | 配置名称，供工具调用时选择 |
-| `baseUrl` | ✅ | API 基础 URL（如 `https://api.openai.com/v1`） |
-| `model` | ✅ | 多模态视觉模型名称 |
+| `name` | ✅ | 配置名称（供 `config_name` 选择） |
+| `baseUrl` | ✅ | API 地址（如 `https://api.openai.com/v1`） |
+| `model` | ❌ | 模型名。**不填 = 使用服务端默认模型**，方便本地切换 |
 | `apiKey` | ❌ | API Key（本地服务可省略） |
-| `maxTokens` | ❌ | 单次最大 token（默认 1024） |
-| `timeoutMs` | ❌ | 请求超时（默认 120000ms） |
+| `maxTokens` | ❌ | 最大 token（默认 4096） |
+| `timeoutMs` | ❌ | 超时毫秒（默认 120000） |
 
-## Claude Code 集成
-
-### 方式一：命令行全局注册（推荐）
-
-lmvts 已通过 `claude mcp add` 注册到用户级配置，每次启动 Claude Code 自动生效：
-
-```bash
-claude mcp add lmvts --scope user -- node C:/Users/32559/Desktop/lmvts/dist/index.js
-```
-
-如需添加视觉 API 配置：
-
-```bash
-claude mcp add lmvts --scope user -e LMVTS_VISION_CONFIGS='[{"name":"local-llama","baseUrl":"http://127.0.0.1:8080/v1","model":"gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"}]' -- node C:/Users/32559/Desktop/lmvts/dist/index.js
-```
-
-注册后 `claude mcp list` 可看到：
-```
-lmvts: node C:/.../lmvts/dist/index.js - ✔ Connected
-```
-
-### 方式二：项目配置（`.mcp.json`）
-
-在项目根目录创建 `.mcp.json`：
+**多配置示例：**
 
 ```json
-{
-  "mcpServers": {
-    "lmvts": {
-      "command": "node",
-      "args": ["C:/Users/32559/Desktop/lmvts/dist/index.js"]
-    }
-  }
-}
-```
-}
+[
+  {"name": "openai", "baseUrl": "https://api.openai.com/v1", "apiKey": "sk-xxx", "model": "gpt-4o"},
+  {"name": "local", "baseUrl": "http://127.0.0.1:8080/v1"},
+  {"name": "ollama", "baseUrl": "http://localhost:11434/v1", "model": "llava"}
+]
 ```
 
-### 方式三：命令行临时添加
+---
 
-```bash
-claude mcp add lmvts -- node ./dist/index.js
-```
+## Resources（内置资源）
 
-## 工具说明
+通过 MCP Resources 协议提供截图历史和配置查询：
 
-### 1. `screenshot` —— 截图
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `mode` | `fullscreen` / `window` / `region` / `list` | ✅ | 截图模式 |
-| `windowId` | string | ❌ | 窗口模式下的窗口 id（由 `mode=list` 返回） |
-| `region` | `{x, y, width, height}` | ❌ | 区域模式的坐标范围（仅 `mode=region` 时需要） |
-| `scale` | number (0.1~1.0) | ❌ | 缩放比例，缩小图片可减少 API token 消耗 |
-
-**新增 `region` 模式**：截取屏幕的指定区域，适合只关注画面某一部分时使用。
-
-**新增 `scale` 参数**：截图后自动缩放，减少 base64 体积和 API token 使用量。
-
-**示例调用**：
-```
-Claude: 截取当前屏幕
-→ screenshot({ mode: "fullscreen" })
-
-Claude: 截取屏幕左上角 500x300 区域
-→ screenshot({ mode: "region", region: { x: 0, y: 0, width: 500, height: 300 } })
-
-Claude: 全屏截图并缩小到 50%
-→ screenshot({ mode: "fullscreen", scale: 0.5 })
-
-Claude: 列出所有窗口然后截取 VS Code
-→ screenshot({ mode: "list" })
-→ screenshot({ mode: "window", windowId: "134614" })
-```
-
-### 2. `analyze_image` —— 视觉分析
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `image_base64` | string | ✅ | PNG 图片的 base64（由 screenshot 返回） |
-| `prompt` | string | ✅ | 自由指定分析指令 |
-| `config_name` | string | ❌ | 使用的 API 配置名 |
-
-**示例调用**：
-```
-Claude: 分析截图中的界面元素
-→ analyze_image({
-    image_base64: "...",
-    prompt: "请描述这个界面的布局、按钮位置和文字内容"
-  })
-```
-
-### 3. `resize_image` —— 缩放图片（新增）
-
-| 参数 | 类型 | 必填 | 说明 |
-|------|------|------|------|
-| `image_base64` | string | ✅ | 原始图片的 base64 |
-| `scale` | number (0.01~1.0) | ✅ | 缩放比例，如 0.5 表示缩小到 50% |
-
-在 `analyze_image` 之前使用，可大幅减少 token 消耗。高分辨率截图（如 4K）缩小到 50% 通常能减少 75% 的 base64 体积。
-
-```
-Claude: 缩小截图再分析
-→ resize_image({ image_base64: "...", scale: 0.5 })
-→ analyze_image({ image_base64: "缩小后的base64...", prompt: "分析界面" })
-```
-
-### 4. `get_apis` —— 查看可用 API 配置
-
-无参数，返回当前可用的视觉 API 配置列表。
-
-## Resources（新增）
-
-lmvts 提供以下 MCP Resources，让 Claude 可以随时查询状态：
-
-| URI | 说明 |
+| URI | 内容 |
 |-----|------|
-| `lmvts://configs` | 当前所有 API 配置的 JSON 详情 |
-| `lmvts://screenshots/latest` | 最近一次截图元数据 |
-| `lmvts://screenshots/history` | 本次会话的所有截图历史 |
-| `lmvts://screenshots/{shot-id}` | 指定 ID 的截图信息 |
+| `lmvts://configs` | 当前 API 配置 JSON |
+| `lmvts://screenshots/latest` | 最近截图元数据 |
+| `lmvts://screenshots/history` | 会话内截图历史 |
+| `lmvts://screenshots/{id}` | 指定 ID 的截图信息 |
 
-## 典型工作流
+---
 
-### 视觉纠错循环
+## 工作流示例
 
-```
-1. Claude 执行某个操作（如修改代码、点击按钮）
-2. Claude 调用 screenshot 截图
-3. (可选) Claude 调用 resize_image 缩小图片节省 token
-4. Claude 调用 analyze_image 分析截图
-5. Claude 根据 API 返回的文字描述判断操作是否成功
-6. 如有问题，Claude 调整操作并重复 2-6
-```
-
-### 区域分析
+### 调试代码
 
 ```
-1. 用户关注屏幕的某一部分（如 VS Code 的终端区域）
-2. Claude 调用 screenshot({ mode: "region", region: {...} }) 只截取目标区域
-3. 调用 analyze_image 分析该区域
-4. 节省 token 且聚焦分析目标
+用户: "帮我看看终端里的报错"
+Claude: → observe({ prompt: "终端中的错误信息和行号", target: "终端" })
+       → "TypeError: Cannot read property 'x' of undefined at line 42"
+用户: "哦，明白了"
 ```
 
-## 平台支持
+### 验证界面修改
 
-| 平台 | 全屏截图 | 窗口截图 | 窗口列表 | 区域截图 |
-|------|---------|---------|---------|---------|
-| Windows | ✅ PowerShell + .NET | ✅ PrintWindow API | ✅ Win32 API | ✅ 全屏+裁剪 |
-| macOS | ✅ screencapture | ✅ screencapture -l | ✅ osascript | ✅ 全屏+裁剪 |
-| Linux | ✅ import/scrot | ✅ import -window | ✅ wmctrl | ✅ 全屏+裁剪 |
+```
+用户: "把我刚才改的页面截个图"
+Claude: → screenshot({ mode: "fullscreen", scale: 0.5 })
+       → analyze_image({ image_base64: "...", prompt: "页面布局是否正确？" })
+       → "按钮位置正确，标题显示正常，间距略大"
+```
+
+### 对比前后变化
+
+```
+用户: "点一下登录按钮，看看弹窗对不对"
+Claude: → screenshot({ mode: "region", region: { x: 500, y: 300, width: 400, height: 300 } })
+       → analyze_image({ image_base64: "...", prompt: "弹窗内容是什么？" })
+```
+
+---
 
 ## 项目结构
 
@@ -208,14 +249,28 @@ lmvts/
 ├── package.json
 ├── tsconfig.json
 ├── README.md
+├── skill/
+│   ├── SKILL.md              # Claude Code Skill（/lmvts-mcp 命令）
+│   └── lmvts.md              # 自动触发规则文件
+├── scripts/
+│   └── install-skill.mjs     # postinstall 安装脚本
 ├── src/
 │   ├── index.ts              # MCP Server 主入口（工具 + Resources）
 │   └── lib/
 │       ├── screenshot.ts     # 跨平台截图实现
 │       ├── vision.ts         # OpenAI 兼容视觉 API 封装
-│       └── history.ts        # 截图历史管理（新增）
+│       └── history.ts        # 截图历史管理
 └── dist/                     # 编译输出
 ```
+
+## 平台支持
+
+| 功能 | Windows | macOS | Linux |
+|------|---------|-------|-------|
+| 全屏截图 | ✅ PowerShell + .NET | ✅ screencapture | ✅ import/scrot |
+| 窗口截图 | ✅ PrintWindow API | ✅ screencapture -l | ✅ import -window |
+| 窗口列表 | ✅ Win32 API | ✅ osascript | ✅ wmctrl |
+| 区域截图 | ✅ 全屏 + 裁剪 | ✅ 全屏 + 裁剪 | ✅ 全屏 + 裁剪 |
 
 ## 开发
 
@@ -226,15 +281,20 @@ npm run dev
 # 构建
 npm run build
 
-# 验证 MCP Server 连接
+# 测试 MCP Server
 node dist/index.js
-# 启动后通过 stdin/stdout 与 MCP 客户端通信
 ```
 
-## 注意事项
+---
 
-- **图片不暴露给 Claude**：MCP 工具只返回 API 分析的文字结果，Claude 无法直接"看到"图片
-- **prompt 自由指定**：工具不预设分析指令，由 Claude 根据任务需要自由决定如何分析
-- **多配置切换**：可同时配置多个视觉 API，通过 `config_name` 参数切换
-- **临时文件**：截图保存在系统临时目录，由 OS 自动清理
-- **截图历史**：共保留 100 条记录，但 base64 数据仅保留最近 3 条以节省内存
+## 技术细节
+
+- **截图**：Windows 使用 PowerShell + .NET `System.Drawing` / `PrintWindow`；macOS 使用 `screencapture`；Linux 使用 `import`/`scrot`
+- **图片缩放**：基于 `pngjs` 最近邻插值，纯 JS 实现，无需额外系统依赖
+- **通信**：通过 MCP stdio 传输协议与 Claude Code 双向通信
+- **临时文件**：截图保存在系统临时目录，进程退出时自动清理
+- **历史管理**：保留最近 100 条记录，base64 数据仅保留最近 3 条以节省内存
+
+## 许可
+
+MIT

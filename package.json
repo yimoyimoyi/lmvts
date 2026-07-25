@@ -8,13 +8,16 @@
   },
   "files": [
     "dist",
+    "skill",
     "README.md"
   ],
   "scripts": {
     "build": "tsc",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
-    "prepublishOnly": "npm run build"
+    "postinstall": "node scripts/install-skill.mjs",
+    "prepublishOnly": "npm run build",
+    "setup": "node scripts/install-skill.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
