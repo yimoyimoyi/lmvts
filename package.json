@@ -1,6 +1,6 @@
 {
   "name": "lmvts",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "LLM Visual Tool Server - MCP server for screenshot capture and external vision API analysis",
   "type": "module",
   "bin": {

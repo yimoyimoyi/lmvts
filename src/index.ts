@@ -100,12 +100,37 @@ const ResizeImageArgs = z.object({
     .describe("缩放比例（0.01~1.0），如 0.5 表示缩小到 50%"),
 });
 
+const ObserveArgs = z.object({
+  prompt: z
+    .string()
+    .min(1, "prompt 不能为空")
+    .describe("分析指令，告诉视觉 API 需要关注什么"),
+  target: z
+    .string()
+    .optional()
+    .default("screen")
+    .describe(
+      "观察目标。不填或填 screen = 全屏；填窗口标题关键词 = 自动找到该窗口并截图分析，如 \"VS Code\"、\"Chrome\""
+    ),
+  config_name: z
+    .string()
+    .optional()
+    .describe("使用的 API 配置名（为空则使用默认配置）"),
+  scale: z
+    .number()
+    .min(0.1)
+    .max(1.0)
+    .optional()
+    .default(0.5)
+    .describe("截图缩放比例（0.1~1.0），默认 0.5 以节省 token"),
+});
+
 // ──────────── 创建 MCP Server ────────────
 
 const server = new Server(
   {
     name: "lmvts",
-    version: "0.2.0",
+    version: "0.3.0",
     description: "LLM Visual Tool Server —— 截图 + 外部视觉 API 分析",
   },
   {
@@ -205,6 +230,35 @@ const TOOLS: Tool[] = [
     },
   },
   {
+    name: "observe",
+    description:
+      "【一步到位】指定 prompt + 目标窗口（或全屏），自动截图→分析→返回结果。" +
+      "无需手动分两步调用 screenshot + analyze_image。例如：observe({ prompt: \"代码有什么错误？\", target: \"VS Code\" })",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "分析指令，告诉视觉 API 需要关注什么",
+        },
+        target: {
+          type: "string",
+          description:
+            "观察目标。不填或填 screen = 全屏；填窗口标题关键词 = 自动找到该窗口",
+        },
+        config_name: {
+          type: "string",
+          description: "使用的 API 配置名（为空则使用默认配置）",
+        },
+        scale: {
+          type: "number",
+          description: "截图缩放比例（0.1~1.0），默认 0.5 以节省 token",
+        },
+      },
+      required: ["prompt"],
+    },
+  },
+  {
     name: "get_apis",
     description:
       "列出当前可用的视觉 API 配置（名称、baseUrl、model），供选择使用",
@@ -233,6 +287,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         return await handleAnalyzeImage(rawArgs);
       case "resize_image":
         return await handleResizeImage(rawArgs);
+      case "observe":
+        return await handleObserve(rawArgs);
       case "get_apis":
         return handleGetApis();
       default:
@@ -533,6 +589,72 @@ async function handleResizeImage(rawArgs: Record<string, any>) {
   };
 }
 
+async function handleObserve(rawArgs: Record<string, any>) {
+  const args = ObserveArgs.parse(rawArgs);
+
+  // 1. 确定截图目标
+  let shotResult: CaptureResult;
+  const target = args.target?.toLowerCase().trim() || "screen";
+
+  if (target === "screen") {
+    // 全屏截图
+    shotResult = await capture({ mode: "fullscreen" });
+  } else {
+    // 按窗口标题关键词查找
+    const wins = await listWindows();
+    const match = wins.find((w) => w.title.toLowerCase().includes(target));
+    if (!match) {
+      throw new Error(
+        `未找到标题包含 "${target}" 的窗口。可用窗口：\n` +
+          wins
+            .slice(0, 10)
+            .map((w) => `  [${w.id}] ${w.title}`)
+            .join("\n")
+      );
+    }
+    shotResult = await capture({ mode: "window", windowId: match.id });
+  }
+
+  // 2. 缩放
+  const scale = args.scale ?? 0.5;
+  let base64 = shotResult.base64;
+  if (scale < 1.0) {
+    const buf = Buffer.from(base64, "base64");
+    const resized = await resizePng(buf, scale);
+    base64 = resized.toString("base64");
+  }
+
+  // 3. 分析
+  const visionResult: VisionResponse = await analyzeImage({
+    imageBase64: base64,
+    prompt: args.prompt,
+    configName: args.config_name,
+  });
+
+  // 4. 记录到历史
+  history.add({
+    filePath: shotResult.filePath,
+    width: Math.round(shotResult.width * scale),
+    height: Math.round(shotResult.height * scale),
+    bounds: shotResult.bounds,
+    mode: target === "screen" ? "fullscreen" : "window",
+    base64,
+  });
+
+  const usageText = visionResult.usage
+    ? `\n[token 用量: prompt=${visionResult.usage.promptTokens ?? "?"}, completion=${visionResult.usage.completionTokens ?? "?"}, total=${visionResult.usage.totalTokens ?? "?"}]`
+    : "";
+
+  const text =
+    `🔍 观察结果（目标: ${target === "screen" ? "全屏" : target}，模型: ${visionResult.model}）：\n\n` +
+    visionResult.content +
+    usageText;
+
+  return {
+    content: [{ type: "text", text }],
+  };
+}
+
 function handleGetApis() {
   const configs = getConfigs();
   const text =
@@ -556,8 +678,8 @@ function handleGetApis() {
 async function main() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("[lmvts] MCP Server v0.2.0 已启动，等待连接...");
-  console.error(`[lmvts] 工具列表: screenshot, analyze_image, resize_image, get_apis`);
+  console.error("[lmvts] MCP Server v0.3.0 已启动，等待连接...");
+  console.error(`[lmvts] 工具列表: screenshot, analyze_image, resize_image, observe, get_apis`);
   console.error(`[lmvts] 资源列表: lmvts://configs, lmvts://screenshots/{latest,history,id}`);
 }
 
