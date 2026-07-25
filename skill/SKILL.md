@@ -3,9 +3,9 @@ name: lmvts-mcp
 description: LLM Visual Tool Server —— 截图 + 外部视觉 API 分析。当用户需要截取屏幕、分析界面、查看画面状态、或进行视觉纠错时使用。也适用于需要"看到"界面以验证操作结果、检查 UI 显示、或描述屏幕内容的场景。可被 /lmvts-mcp 或 /lmvts 命令唤起。
 ---
 
-# lmvts —— 视觉工具指南
+# lmvts —— 通用 MCP 视觉工具指南
 
-当用户需要"看到"屏幕上的内容时，使用 lmvts MCP 工具进行截图和视觉分析。
+当 AI 需要"看到"屏幕上的内容时，使用 lmvts MCP 工具进行截图和视觉分析。
 
 ## 可用工具
 

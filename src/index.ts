@@ -3,14 +3,20 @@
 /**
  * lmvts —— LLM Visual Tool Server
  *
- * MCP Server，为 Claude Code 等 Agent 提供：
+ * 通用 MCP Server，兼容任意 MCP 客户端（Claude Code、Continue.dev、VS Code 等）。
+ *
+ * 传输方式：
+ *   - stdio（默认）：标准输入/输出，适合 Claude Code、Continue.dev 等
+ *   - http（--port 参数）：HTTP + StreamableHTTP，适合远程部署、Web 客户端
+ *
+ * 提供能力：
  *   1. screenshot     —— 截取屏幕（全屏 / 窗口 / 区域 / 列出窗口）
  *   2. analyze_image  —— 将图片发送给外部视觉 API，返回纯文本分析
  *   3. resize_image   —— 缩放图片节省 token
- *   4. get_apis       —— 查看可用 API 配置
+ *   4. observe        —— 截图+分析一步到位
+ *   5. get_apis       —— 查看可用 API 配置
  *
- * 关键设计：图片只发给外部 API，不暴露给 Claude。
- * Claude 通过 API 返回的文字描述来理解画面。
+ * 关键设计：图片只发给外部 API，不暴露给 LLM。
  *
  * Resources:
  *   lmvts://configs              — 当前 API 配置列表
@@ -21,6 +27,7 @@
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -29,6 +36,7 @@ import {
   Tool,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import http from "http";
 
 import {
   capture,
@@ -675,25 +683,111 @@ function handleGetApis() {
 
 // ──────────── 启动 Server ────────────
 
-async function main() {
+/**
+ * 解析命令行参数
+ */
+function parseArgs() {
+  const args = process.argv.slice(2);
+
+  // --http 或 --port 启用 HTTP 模式
+  const useHttp = args.includes("--http") || args.includes("-H");
+  const portStr =
+    args.find((a) => a.startsWith("--port="))?.split("=")[1] ||
+    args.find((a) => a.startsWith("-p="))?.split("=")[1] ||
+    process.env.LMVTS_PORT ||
+    "3100";
+  const port = parseInt(portStr, 10);
+
+  // 允许跨域（HTTP 模式下）
+  const allowedOrigin = args.find((a) => a.startsWith("--origin="))?.split("=")[1] || "*";
+
+  return { useHttp, port, allowedOrigin };
+}
+
+/**
+ * stdio 模式 —— 标准输入/输出
+ * 适用于 Claude Code、Continue.dev 等桌面端 MCP 客户端
+ */
+async function startStdio() {
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error("[lmvts] MCP Server v0.3.0 已启动，等待连接...");
-  console.error(`[lmvts] 工具列表: screenshot, analyze_image, resize_image, observe, get_apis`);
-  console.error(`[lmvts] 资源列表: lmvts://configs, lmvts://screenshots/{latest,history,id}`);
+  console.error("[lmvts] MCP Server v0.3.0 (stdio) 已启动，等待连接...");
+  console.error(`[lmvts] 工具: screenshot, analyze_image, resize_image, observe, get_apis`);
+  console.error(`[lmvts] 资源: lmvts://configs, lmvts://screenshots/{latest,history,id}`);
+}
+
+/**
+ * HTTP 模式 —— 通过 HTTP + StreamableHTTP 协议通信
+ * 适用于远程部署、Web 客户端、任意 MCP 兼容工具
+ */
+async function startHttp(port: number, allowedOrigin: string) {
+  const transport = new StreamableHTTPServerTransport({});
+
+  const httpServer = http.createServer(async (req, res) => {
+    // CORS 头
+    res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+
+    // 预检请求
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      await transport.handleRequest(req, res);
+    } catch (err: any) {
+      // handleRequest 内部已处理错误，但以防万一
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: err.message || "Internal Server Error" }));
+      }
+    }
+  });
+
+  await server.connect(transport);
+  httpServer.listen(port, () => {
+    console.error(`[lmvts] MCP Server v0.3.0 (HTTP) 已启动`);
+    console.error(`[lmvts]   地址: http://localhost:${port}`);
+    console.error(`[lmvts]   协议: StreamableHTTP (MCP) — 任意 MCP 客户端均可连接`);
+    console.error(`[lmvts]   工具: screenshot, analyze_image, resize_image, observe, get_apis`);
+    console.error(`[lmvts]   资源: lmvts://configs, lmvts://screenshots/{latest,history,id}`);
+  });
+
+  // 优雅关闭
+  const shutdown = async () => {
+    await cleanupTemp();
+    await transport.close();
+    httpServer.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+async function main() {
+  const { useHttp, port, allowedOrigin } = parseArgs();
+
+  if (useHttp) {
+    await startHttp(port, allowedOrigin);
+  } else {
+    await startStdio();
+
+    // stdio 模式下的进程退出处理
+    process.on("SIGINT", async () => {
+      await cleanupTemp();
+      process.exit(0);
+    });
+    process.on("SIGTERM", async () => {
+      await cleanupTemp();
+      process.exit(0);
+    });
+  }
 }
 
 main().catch((err) => {
   console.error("[lmvts] 致命错误:", err);
   process.exit(1);
-});
-
-// 进程退出时清理临时文件
-process.on("SIGINT", async () => {
-  await cleanupTemp();
-  process.exit(0);
-});
-process.on("SIGTERM", async () => {
-  await cleanupTemp();
-  process.exit(0);
 });

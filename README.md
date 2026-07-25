@@ -3,17 +3,27 @@
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/MCP-Server-orange" alt="MCP Server">
+  <img src="https://img.shields.io/badge/transport-stdio%20%7C%20http-brightgreen" alt="Transport">
 </p>
 
 <h1 align="center">📷 lmvts</h1>
 <p align="center"><b>L</b>anguage <b>M</b>odel <b>V</b>isual <b>T</b>ool <b>S</b>erver</p>
-<p align="center"><i>让 Claude Code 通过外部视觉 API "看"到你的屏幕</i></p>
+<p align="center"><i>通用 MCP Server —— 让 AI 通过外部视觉 API "看"到屏幕</i></p>
+
+<p align="center">
+  兼容任意 MCP 客户端：
+  <b>Claude Code</b> ·
+  <b>Continue.dev</b> ·
+  <b>VS Code</b> ·
+  <b>Cline</b> ·
+  <b>自定义客户端</b>
+</p>
 
 ---
 
 ## 概述
 
-**lmvts** 是一个 MCP (Model Context Protocol) Server，为 Claude Code 等 AI Agent 提供屏幕截图和视觉分析能力。它解决了 LLM 的一个核心局限——**无法直接看到界面**。
+**lmvts** 是一个通用 MCP (Model Context Protocol) Server，为 AI Agent 提供屏幕截图和视觉分析能力。它解决了 LLM 的核心局限——**无法直接看到界面**。
 
 ### 工作方式
 
@@ -21,7 +31,7 @@
 你: "帮我看看 VS Code 里有什么错误？"
   │
   ▼
-Claude → observe({ prompt: "代码错误？", target: "VS Code" })
+AI Agent → observe({ prompt: "代码错误？", target: "VS Code" })
   │                           │
   │    ┌──────────────────────┘
   │    ▼
@@ -44,10 +54,11 @@ Claude → observe({ prompt: "代码错误？", target: "VS Code" })
 
 | 原则 | 说明 |
 |------|------|
-| 🛡️ **图片不给 Claude** | 截图只发给外部视觉 API，Claude 只接收文字描述 |
+| 🛡️ **图片不给 LLM** | 截图只发给外部视觉 API，AI 只接收文字描述 |
 | 🔧 **API 无关** | 兼容任意 OpenAI 格式的视觉模型（llama.cpp、GPT-4o、Ollama 等） |
 | 🎯 **自由 prompt** | 分析指令由你决定，工具不预设模板 |
 | 🔄 **多配置切换** | 可同时配置多个视觉后端，随时切换 |
+| 🌐 **传输无关** | 支持 stdio 和 HTTP 两种传输方式 |
 
 ---
 
@@ -66,35 +77,77 @@ Claude → observe({ prompt: "代码错误？", target: "VS Code" })
 git clone https://github.com/YOUR_USERNAME/lmvts.git
 cd lmvts
 npm install
+npm run build
 ```
 
-`npm install` 会自动安装 Claude Code Skill（见下方说明）。
+## 连接方式
 
-### 注册 MCP 服务器到 Claude Code
+lmvts 支持两种传输方式，适配不同的使用场景：
+
+### 方式一：stdio（默认）—— 桌面 MCP 客户端
+
+适用于 Claude Code、Continue.dev、VS Code 扩展等桌面端 MCP 客户端。
+
+**启动：**
 
 ```bash
-# 全局注册（推荐——重启不丢失）
+node dist/index.js
+# 默认 stdio 模式，通过标准输入/输出与客户端通信
+```
+
+**注册到 Claude Code：**
+
+```bash
 claude mcp add lmvts --scope user -- node /绝对路径/to/lmvts/dist/index.js
 ```
 
-验证连接：
+**注册到其他 MCP 客户端：**
+
+```json
+{
+  "mcpServers": {
+    "lmvts": {
+      "command": "node",
+      "args": ["/path/to/lmvts/dist/index.js"]
+    }
+  }
+}
+```
+
+### 方式二：HTTP —— 远程/Web MCP 客户端
+
+适用于远程部署、Web 应用、或任意支持 StreamableHTTP 协议的客户端。
+
+**启动：**
 
 ```bash
-claude mcp list
+# 默认端口 3100
+node dist/index.js --http
 
-# 输出示例：
-# lmvts: node /path/to/lmvts/dist/index.js - ✔ Connected
+# 指定端口
+node dist/index.js --http --port=8080
+
+# 自定义跨域
+node dist/index.js --http --port=8080 --origin=https://myapp.com
+```
+
+**验证连接：**
+
+```bash
+curl -X POST http://localhost:3100 \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```
 
 ### Claude Code Skill 自动安装
 
-`npm install` 会自动通过 `postinstall` 脚本将 lmvts 的 **Skill** 和 **规则文件** 安装到 `~/.claude/` 中。安装后你可以在 Claude Code 中使用：
+如果使用 Claude Code，`npm install` 会自动通过 `postinstall` 脚本安装 Skill 和规则文件：
 
 - **`/lmvts-mcp`** 命令唤起技能指南
-- 所有 5 个 MCP 工具自动可用
-- 提及"截图""分析界面"时自动触发视觉分析
+- 提到"截图""分析界面"时自动触发
 
-> 如果安装后 skill 未生效，可手动运行：`npm run setup`
+> 如果未生效，可手动运行：`npm run setup`
 
 ---
 
@@ -262,6 +315,17 @@ lmvts/
 │       └── history.ts        # 截图历史管理
 └── dist/                     # 编译输出
 ```
+
+## 传输方式对比
+
+| 特性 | stdio | HTTP |
+|------|-------|------|
+| 启动命令 | `node dist/index.js` | `node dist/index.js --http` |
+| 端口 | — | 3100（可通过 `--port` 修改） |
+| 协议 | 标准输入/输出 | StreamableHTTP |
+| 适用场景 | 桌面 MCP 客户端 | 远程部署、Web 应用 |
+| 典型客户端 | Claude Code、Continue.dev、VS Code、Cline | 自定义 Web 客户端、跨网络访问 |
+| 安全性 | 本地进程，无需鉴权 | 需要自行管理网络访问控制 |
 
 ## 平台支持
 
