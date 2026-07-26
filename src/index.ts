@@ -51,7 +51,7 @@ import {
   getCurrentConfigInfo,
   type VisionClient,
 } from "./lib/vision.js";
-import { history } from "./lib/history.js";
+import { history, type HistoryEntry } from "./lib/history.js";
 import { sanitizeError } from "./lib/retry.js";
 import {
   resolveTaskType,
@@ -239,25 +239,34 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
     return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(providers, null, 2) }] };
   }
 
+  // ── 截图资源：返回元数据，不返回 base64 以避免污染 LLM 上下文 ──
+
+  /** 剥离 base64 字段后返回可安全暴露的元数据 */
+  function sanitizeEntry(e: HistoryEntry) {
+    const { base64: _, ...rest } = e;
+    return rest;
+  }
+
   if (uri === "lmvts://screenshots/latest") {
     const latest = history.getLatest();
     return {
       contents: [{
         uri, mimeType: "application/json",
-        text: JSON.stringify(latest || { message: "暂无截图记录" }, null, 2),
+        text: JSON.stringify(latest ? sanitizeEntry(latest) : { message: "暂无截图记录" }, null, 2),
       }],
     };
   }
 
   if (uri === "lmvts://screenshots/history") {
-    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(history.getAll(), null, 2) }] };
+    const safe = history.getAll().map(sanitizeEntry);
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(safe, null, 2) }] };
   }
 
   const m = uri.match(/^lmvts:\/\/screenshots\/(shot-\d+)$/);
   if (m) {
     const entry = history.get(m[1]);
     if (!entry) throw new Error(`未找到截图: ${m[1]}`);
-    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(entry, null, 2) }] };
+    return { contents: [{ uri, mimeType: "application/json", text: JSON.stringify(sanitizeEntry(entry), null, 2) }] };
   }
 
   throw new Error(`未知资源: ${uri}`);
@@ -386,7 +395,7 @@ async function handleResizeImage(rawArgs: Record<string, any>) {
       },
       {
         type: "text",
-        text: JSON.stringify({ width, height, base64: newBase64, original_length: imageInput.length, new_length: newBase64.length }),
+        text: JSON.stringify({ width, height, original_length: imageInput.length, new_length: newBase64.length }),
       },
     ],
   };
