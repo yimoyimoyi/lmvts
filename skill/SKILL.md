@@ -10,7 +10,7 @@ description: LLM Visual Tool Server —— 截图 + 外部视觉 API 分析。�
 ## 可用工具
 
 ### 1. `screenshot` —— 截图
-截取屏幕画面，返回 base64 图片数据供后续分析。
+截取屏幕画面，返回元数据 + history_id（如 shot-1），**不返回 base64** 以避免浪费 token。
 
 **模式**：
 - `fullscreen`（默认）：全屏截图
@@ -21,11 +21,13 @@ description: LLM Visual Tool Server —— 截图 + 外部视觉 API 分析。�
 **可选参数**：
 - `scale`（0.1~1.0）：缩放比例，高分辨率截图建议缩小节约 token
 
+**后续使用**：将 history_id 传给 `analyze_image(image_base64="shot-1")` 来引用此截图。
+
 ### 2. `analyze_image` —— 视觉分析
 将截图发给外部视觉 API 分析，返回文字描述。
 
 **参数**：
-- `image_base64`：截图返回的 base64 数据
+- `image_base64`：截图返回的 history_id（如 `shot-1`），或 base64 / Data URI / 文件路径 / URL
 - `prompt`：自由指定分析指令（如"描述界面布局"、"检查错误信息"）
 - `config_name`：（可选）选择特定的视觉 API 配置
 
@@ -33,7 +35,7 @@ description: LLM Visual Tool Server —— 截图 + 外部视觉 API 分析。�
 在 analyze_image 之前缩放，大幅减少 token 消耗。
 
 **参数**：
-- `image_base64`：原始 base64
+- `image_base64`：原始 base64 或 history_id（如 `shot-1`）
 - `scale`：缩放比例（0.01~1.0）
 
 ### 4. `observe` —— 一步到位观察
@@ -63,23 +65,23 @@ observe({ prompt: "描述这个界面" })
 → 直接返回分析文本
 ```
 
-### 精细控制：多步截图分析
+### 精细控制：多步截图分析（无 base64 污染）
 ```
 screenshot({ mode: "fullscreen" })
-→ analyze_image({ image_base64: "...", prompt: "描述这个界面" })
+→ analyze_image({ image_base64: "shot-1", prompt: "描述这个界面" })
 ```
 
 ### 窗口截图
 ```
 screenshot({ mode: "list" })
 → screenshot({ mode: "window", windowId: "xxx" })
-→ analyze_image({ image_base64: "...", prompt: "检查窗口内容" })
+→ analyze_image({ image_base64: "shot-1", prompt: "检查窗口内容" })
 ```
 
 ### 区域分析 + 缩放
 ```
 screenshot({ mode: "region", region: { x: 0, y: 0, width: 500, height: 300 }, scale: 0.5 })
-→ analyze_image({ image_base64: "...", prompt: "分析这个区域" })
+→ analyze_image({ image_base64: "shot-1", prompt: "分析这个区域" })
 ```
 
 ## 资源（Resources）
@@ -89,6 +91,6 @@ screenshot({ mode: "region", region: { x: 0, y: 0, width: 500, height: 300 }, sc
 
 ## 设计原则
 
-- **图片不暴露给 Claude**：Claude 只接收 API 返回的文字描述，不直接看图片
+- **图片 base64 不进入 LLM 上下文**：screenshot 只返回 ID，图片数据由服务器内部传给视觉 API
 - **自由 prompt**：根据任务需要灵活指定分析指令
 - **多配置切换**：可配置多个视觉 API 后端

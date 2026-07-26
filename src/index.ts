@@ -113,7 +113,7 @@ const server = new Server(
 const TOOLS: Tool[] = [
   {
     name: "screenshot",
-    description: "截取屏幕画面。支持全屏、窗口、区域和列出窗口。返回 base64 / Data URI 供 analyze_image 使用。",
+    description: "截取屏幕画面。支持全屏、窗口、区域和列出窗口。返回元数据 + history_id（如 shot-1），不返回 base64 以避免浪费 token。后续用 analyze_image(image_base64=\"shot-1\") 引用。",
     inputSchema: {
       type: "object",
       properties: {
@@ -136,7 +136,7 @@ const TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        image_base64: { type: "string", description: "图片数据（base64、Data URI、文件路径或 URL）" },
+        image_base64: { type: "string", description: "图片数据（base64、Data URI、文件路径、URL）或 screenshot 返回的 history_id（如 shot-1）" },
         prompt: { type: "string", description: "分析指令" },
         config_name: { type: "string", description: "API 配置名（可选）" },
         task_type: { type: "string", enum: ["auto", "general", "ocr", "ui", "debug", "describe"],
@@ -151,7 +151,7 @@ const TOOLS: Tool[] = [
     inputSchema: {
       type: "object",
       properties: {
-        image_base64: { type: "string", description: "原始 base64" },
+        image_base64: { type: "string", description: "原始 base64 或 screenshot 返回的 history_id（如 shot-1）" },
         scale: { type: "number", description: "缩放比例 0.01~1.0" },
       },
       required: ["image_base64", "scale"],
@@ -265,6 +265,33 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
 
 // ──── 工具实现 ────
 
+/**
+ * 解析图片输入：支持 history_id（shot-N）引用，返回实际 base64
+ * 避免在 LLM 上下文间传递大段 base64 数据
+ */
+function resolveImageInput(input: string): string {
+  // 格式: "shot-1" 或 "history://shot-1"
+  let id: string | null = null;
+  if (/^shot-\d+$/.test(input)) {
+    id = input;
+  } else if (/^history:\/\/shot-\d+$/.test(input)) {
+    id = input.replace("history://", "");
+  }
+
+  if (id) {
+    const entry = history.get(id);
+    if (!entry) {
+      throw new Error(`截图历史记录 ${id} 不存在。使用 screenshot 截图后可通过此 ID 引用。`);
+    }
+    if (!entry.base64) {
+      throw new Error(`截图历史记录 ${id} 的 base64 数据已过期（仅保留最近 3 条），请重新截图。`);
+    }
+    return entry.base64;
+  }
+
+  return input;
+}
+
 async function handleScreenshot(rawArgs: Record<string, any>) {
   const args = ScreenshotArgs.parse(rawArgs);
   const mode = args.mode;
@@ -304,21 +331,14 @@ async function handleScreenshot(rawArgs: Record<string, any>) {
     bounds: result.bounds, mode, base64: result.base64,
   });
 
-  const dataUri = bufferToDataUri(Buffer.from(result.base64, "base64"));
-
+  // 不再返回完整 base64（避免污染 LLM 上下文），仅返回元数据 + history_id
+  // AI 可通过 analyze_image 传入 image_base64="${entry.id}" 引用此截图
   return {
     content: [
       {
         type: "text",
-        text: `截图完成（${entry.id}）：${result.width}×${result.height}，base64 ${result.base64.length} 字符\n` +
-          `如需分析用 analyze_image 传入 image_base64。\n也可用 Data URI：${dataUri.slice(0, 80)}...`,
-      },
-      {
-        type: "text",
-        text: JSON.stringify({
-          file_path: result.filePath, width: result.width, height: result.height,
-          base64: result.base64, data_uri: dataUri, history_id: entry.id,
-        }),
+        text: `截图完成（${entry.id}）：${result.width}×${result.height}，路径: ${result.filePath}\n` +
+          `调用 analyze_image(image_base64="${entry.id}", prompt="你的分析指令") 分析此截图。`,
       },
     ],
   };
@@ -328,8 +348,11 @@ async function handleAnalyzeImage(rawArgs: Record<string, any>) {
   const args = AnalyzeImageArgs.parse(rawArgs);
   const taskType = resolveTaskType(args.task_type as TaskType | undefined, args.prompt);
 
+  // 解析历史引用（shot-N），避免 LLM 上下文间传递大段 base64
+  const imageInput = resolveImageInput(args.image_base64);
+
   // 用 prepareImage 统一处理输入
-  const prepared = await prepareImage(args.image_base64, {
+  const prepared = await prepareImage(imageInput, {
     preferText: shouldPreferText(taskType, args.prompt),
     maxTiles: shouldDisableCrop(taskType) ? 1 : 5,
   });
@@ -347,21 +370,23 @@ async function handleAnalyzeImage(rawArgs: Record<string, any>) {
 
 async function handleResizeImage(rawArgs: Record<string, any>) {
   const args = ResizeImageArgs.parse(rawArgs);
-  const buf = Buffer.from(args.image_base64, "base64");
+  // 解析历史引用
+  const imageInput = resolveImageInput(args.image_base64);
+  const buf = Buffer.from(imageInput, "base64");
   const resized = await resizePng(buf, args.scale);
   const { width, height } = getImageSize(resized);
   const newBase64 = resized.toString("base64");
-  const reduction = Math.round((1 - newBase64.length / args.image_base64.length) * 100);
+  const reduction = Math.round((1 - newBase64.length / imageInput.length) * 100);
 
   return {
     content: [
       {
         type: "text",
-        text: `缩放完成: ${width}×${height}，缩减 ${reduction}%（${args.image_base64.length} → ${newBase64.length} 字符）`,
+        text: `缩放完成: ${width}×${height}，缩减 ${reduction}%（${imageInput.length} → ${newBase64.length} 字符）`,
       },
       {
         type: "text",
-        text: JSON.stringify({ width, height, base64: newBase64, original_length: args.image_base64.length, new_length: newBase64.length }),
+        text: JSON.stringify({ width, height, base64: newBase64, original_length: imageInput.length, new_length: newBase64.length }),
       },
     ],
   };

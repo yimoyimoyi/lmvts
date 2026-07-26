@@ -14,7 +14,8 @@
 ## 工具链使用顺序
 
 1. **首选 `observe`** —— prompt + target，直接出结果
-2. 需要精细控制时：先 `screenshot`，大图可 `resize_image` 缩放，再 `analyze_image`
+2. 需要精细控制时：先 `screenshot`（返回 history_id 如 shot-1，**不返回 base64**），再 `analyze_image(image_base64="shot-1", prompt="...")`
+3. 也可用 `resize_image(image_base64="shot-1", scale=0.5)` 先缩放再分析
 
 ## 参数最佳实践
 
