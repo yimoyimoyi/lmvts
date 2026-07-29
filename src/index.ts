@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 /**
- * lmvts —— LLM Visual Tool Server v0.4.0
+ * lmvts —— LLM Visual Tool Server v0.5.0
  *
  * 通用 MCP Server，支持多供应商视觉 API、智能图片处理、Task Type 系统。
  *
@@ -43,7 +43,7 @@ import {
   getImageSize,
   CaptureResult,
 } from "./lib/screenshot.js";
-import { prepareImage, bufferToDataUri, type PreparedImage } from "./lib/image.js";
+import { prepareImage, bufferToDataUri, computePixelHash, type PreparedImage } from "./lib/image.js";
 import {
   resolveConfig,
   analyzeImageWithRetry,
@@ -62,7 +62,7 @@ import {
   type TaskType,
 } from "./lib/task.js";
 
-const SERVER_VERSION = "0.4.0";
+const SERVER_VERSION = "0.5.0";
 
 // ──── Zod Schema ────
 
@@ -312,12 +312,14 @@ async function handleScreenshot(rawArgs: Record<string, any>) {
     return { content: [{ type: "text", text }] };
   }
 
+  // 始终存原始尺寸截图，不在此缩放（确保 hash 比对精确）
+  // scale 参数仅影响后续 analyze_image/observe 送 API 时的缩放
   let result: CaptureResult;
-  const scale = args.scale ?? 1.0;
 
   if (mode === "region" && args.region) {
     const full = await capture({ mode: "fullscreen" });
     const fullBuf = Buffer.from(full.base64, "base64");
+    const scale = args.scale ?? 1.0;
     const cropped = await resizeAndCropPng(fullBuf, scale, args.region.x, args.region.y, args.region.width, args.region.height);
     result = {
       filePath: full.filePath.replace(/\.png$/, "-region.png"),
@@ -328,20 +330,30 @@ async function handleScreenshot(rawArgs: Record<string, any>) {
     };
   } else {
     result = await capture({ mode: mode as "fullscreen" | "window", windowId: args.windowId });
-    if (scale < 1.0) {
-      const buf = Buffer.from(result.base64, "base64");
-      const resized = await resizePng(buf, scale);
-      result = { ...result, base64: resized.toString("base64"), width: Math.round(result.width * scale), height: Math.round(result.height * scale) };
-    }
   }
+
+  // 基于原始像素计算感知 hash，供后续 analyze/observe 查重
+  const hash = await computePixelHash(result.base64).catch(() => undefined);
+  const sameAsPrev = hash ? history.isSameAsPrevious(hash) : undefined;
 
   const entry = history.add({
     filePath: result.filePath, width: result.width, height: result.height,
-    bounds: result.bounds, mode, base64: result.base64,
+    bounds: result.bounds, mode, base64: result.base64, hash,
   });
 
+  if (sameAsPrev) {
+    return {
+      content: [
+        {
+          type: "text",
+          text: `截图完成（${entry.id}）：${result.width}×${result.height}，画面与 ${sameAsPrev.id} 完全一致，无变化。\n` +
+            `调用 analyze_image(image_base64="${entry.id}") 可复用上次分析结果。`,
+        },
+      ],
+    };
+  }
+
   // 不再返回完整 base64（避免污染 LLM 上下文），仅返回元数据 + history_id
-  // AI 可通过 analyze_image 传入 image_base64="${entry.id}" 引用此截图
   return {
     content: [
       {
@@ -360,6 +372,16 @@ async function handleAnalyzeImage(rawArgs: Record<string, any>) {
   // 解析历史引用（shot-N），避免 LLM 上下文间传递大段 base64
   const imageInput = resolveImageInput(args.image_base64);
 
+  // 像素 hash 查重 —— 画面与之前某张完全一致时复用缓存，不调 API
+  const hash = await computePixelHash(imageInput).catch(() => undefined);
+  if (hash) {
+    const cached = history.findByHash(hash);
+    if (cached) {
+      const text = `分析结果（画面与 ${cached.id} 完全一致，复用缓存）：\n\n${cached.cachedAnalysis}`;
+      return { content: [{ type: "text", text }] };
+    }
+  }
+
   // 用 prepareImage 统一处理输入
   const prepared = await prepareImage(imageInput, {
     preferText: shouldPreferText(taskType, args.prompt),
@@ -371,7 +393,15 @@ async function handleAnalyzeImage(rawArgs: Record<string, any>) {
   const { client } = resolveConfig();
   const content = await analyzeImageWithRetry(client, prepared.data, fullPrompt);
 
-  const tokenInfo = ""; // token 信息后续可扩展
+  // 分析结果缓存：如果输入是历史引用，缓存到该条目
+  const isHistoryRef = /^shot-\d+$/i.test(args.image_base64);
+  if (isHistoryRef) {
+    history.updateAnalysis(args.image_base64, content);
+  } else if (hash) {
+    // 非引用输入（如直接传 base64），也尝试缓存到匹配 hash 的条目
+    const match = history.getAll().find((e) => e.hash === hash);
+    if (match) history.updateAnalysis(match.id, content);
+  }
 
   const text = `分析结果（供应商: ${client.name}, 模型: ${client.model}, 任务: ${taskType}）：\n\n${content}`;
   return { content: [{ type: "text", text }] };
@@ -422,20 +452,34 @@ async function handleObserve(rawArgs: Record<string, any>) {
     shotResult = await capture({ mode: "window", windowId: match.id });
   }
 
-  // 缩放
+  // 先用原始像素 hash 查重（缩放前，确保比对准确定高）
+  const hash = await computePixelHash(shotResult.base64).catch(() => undefined);
+  if (hash) {
+    const cached = history.findByHash(hash);
+    if (cached) {
+      history.add({
+        filePath: shotResult.filePath, width: shotResult.width, height: shotResult.height,
+        bounds: shotResult.bounds, mode: target === "screen" ? "fullscreen" : "window",
+        base64: shotResult.base64, hash,
+      });
+      const text = `🔍 画面无变化（与 ${cached.id} 完全一致），复用上次分析结果：\n\n${cached.cachedAnalysis}`;
+      return { content: [{ type: "text", text }] };
+    }
+  }
+
+  // 新画面 → 缩放后送 API 分析
   const scale = args.scale ?? 0.5;
-  let rawBase64 = shotResult.base64;
+  let apiBase64 = shotResult.base64;
   if (scale < 1.0) {
-    const buf = Buffer.from(rawBase64, "base64");
+    const buf = Buffer.from(apiBase64, "base64");
     const resized = await resizePng(buf, scale);
-    rawBase64 = resized.toString("base64");
+    apiBase64 = resized.toString("base64");
   }
 
   const shotWidth = Math.round(shotResult.width * scale);
   const shotHeight = Math.round(shotResult.height * scale);
 
-  // 用 prepareImage 处理（这里从 base64 构建 Data URI）
-  const dataUri = bufferToDataUri(Buffer.from(rawBase64, "base64"));
+  const dataUri = bufferToDataUri(Buffer.from(apiBase64, "base64"));
   const prepared = await prepareImage(dataUri, {
     preferText: shouldPreferText(taskType, args.prompt),
     maxTiles: shouldDisableCrop(taskType) ? 1 : 5,
@@ -446,12 +490,15 @@ async function handleObserve(rawArgs: Record<string, any>) {
   const { client } = resolveConfig();
   const content = await analyzeImageWithRetry(client, prepared.data, fullPrompt);
 
-  // 记录历史
-  history.add({
-    filePath: shotResult.filePath, width: shotWidth, height: shotHeight,
+  // 记录历史 + 缓存分析结果（存原图，缩放只在送 API 时做）
+  const entry = history.add({
+    filePath: shotResult.filePath, width: shotResult.width, height: shotResult.height,
     bounds: shotResult.bounds, mode: target === "screen" ? "fullscreen" : "window",
-    base64: rawBase64,
+    base64: shotResult.base64, hash,
   });
+  if (entry && content) {
+    history.updateAnalysis(entry.id, content);
+  }
 
   const text = `🔍 观察结果（目标: ${target === "screen" ? "全屏" : target}，供应商: ${client.name}, 模型: ${client.model}, 任务: ${taskType}）：\n\n${content}`;
   return { content: [{ type: "text", text }] };

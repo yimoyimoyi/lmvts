@@ -4,6 +4,8 @@
  * 追踪本次会话中的所有截图记录，支持：
  * - 自动记录每次截图
  * - 按 ID 或时间查询
+ * - 像素 hash 比对查重（避免重复调用视觉 API）
+ * - 分析结果缓存
  * - 资源协议查询（供 MCP Resources 使用）
  */
 
@@ -24,6 +26,10 @@ export interface HistoryEntry {
   bounds: { x: number; y: number; width: number; height: number };
   /** 图片 base64（仅保留最近 3 条，供链式工具使用） */
   base64?: string;
+  /** 像素级 SHA-256 散列（用于比对画面是否变化） */
+  hash?: string;
+  /** 上次分析结果缓存（画面无变化时直接复用） */
+  cachedAnalysis?: string;
 }
 
 class ScreenshotHistoryManager {
@@ -56,6 +62,16 @@ class ScreenshotHistoryManager {
   }
 
   /**
+   * 更新某条记录的缓存分析结果
+   */
+  updateAnalysis(id: string, text: string): void {
+    const entry = this.entries.find((e) => e.id === id);
+    if (entry) {
+      entry.cachedAnalysis = text;
+    }
+  }
+
+  /**
    * 获取最近一次截图
    */
   getLatest(): HistoryEntry | undefined {
@@ -74,6 +90,24 @@ class ScreenshotHistoryManager {
    */
   get(id: string): HistoryEntry | undefined {
     return this.entries.find((e) => e.id === id);
+  }
+
+  /**
+   * 根据像素 hash 查找已有分析结果的截图
+   * 用于画面无变化时跳过 API 调用，直接复用缓存
+   */
+  findByHash(hash: string): HistoryEntry | undefined {
+    return this.entries.find((e) => e.hash === hash && e.cachedAnalysis);
+  }
+
+  /**
+   * 检查新截图是否与上一张像素一致
+   */
+  isSameAsPrevious(hash: string): HistoryEntry | undefined {
+    if (this.entries.length === 0) return undefined;
+    const prev = this.entries[0]; // 上次插入的在索引 0
+    if (prev.hash === hash) return prev;
+    return undefined;
   }
 
   /**

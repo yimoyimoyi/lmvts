@@ -427,3 +427,34 @@ export async function prepareImage(
 export function bufferToDataUri(buffer: Buffer, mimeType = "image/png"): string {
   return `data:${mimeType};base64,${buffer.toString("base64")}`;
 }
+
+/**
+ * 计算图片感知哈希
+ *
+ * 策略：先缩放到 16×16 灰度图再 SHA-256，消除像素级细微差异
+ * （抗锯齿、光标闪烁、GPU 合成抖动等），保留内容结构特征。
+ *
+ * 对比方式：找出 hash 完全一致的条目即视为同一画面（复用缓存）。
+ * 适合：同一窗口连续截图在内容未变时返回相同 hash。
+ */
+export async function computePixelHash(base64OrDataUri: string): Promise<string> {
+  // 提取裸 base64
+  let b64 = base64OrDataUri;
+  if (b64.startsWith("data:")) {
+    b64 = b64.split(",")[1] || "";
+    if (!b64) throw new Error("无效的 Data URI");
+  }
+  const buf = Buffer.from(b64, "base64");
+  try {
+    // 缩放到 16×16 灰度 → 消除高频率像素差异
+    const small = await sharp(buf)
+      .resize(16, 16, { fit: "fill" })
+      .grayscale()
+      .raw()
+      .toBuffer();
+    return createHash("sha256").update(small).digest("hex");
+  } catch {
+    // sharp 处理失败时退回到文件级 hash
+    return createHash("sha256").update(buf).digest("hex");
+  }
+}

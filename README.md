@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.4.0-blue" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.5.0-blue" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/MCP-Server-orange" alt="MCP Server">
@@ -65,6 +65,7 @@ AI → observe({ prompt: "代码错误？", target: "VS Code", task_type: "debug
 | 🔌 **14 家供应商预设** | 国内外主流视觉 API 一键切换，无需改配置 |
 | 🎯 **任务感知分析** | `task_type` 自动优化压缩策略 + 追加专业提示词 |
 | 🖼️ **智能图片处理** | sharp 引擎：自动压缩、长图裁剪、SSRF 防护、LRU 缓存 |
+| 🧠 **画面查重免 API** | 感知哈希比对，相同画面自动复用缓存，不浪费 API 调用 |
 | 🌐 **双传输模式** | stdio（桌面客户端）+ HTTP StreamableHTTP（远程部署） |
 | 🔄 **自动视觉验证** | UI 改动后自动截图验证（搭配 `/visual-verify` skill） |
 
@@ -204,35 +205,38 @@ observe({ prompt: "按钮位置在哪？", target: "Chrome", scale: 0.3 })
 
 ### 📸 `screenshot` — 截图
 
-截图保存到临时目录，返回 base64 + Data URI。
+截图保存到临时目录，返回元数据 + `history_id`（如 `shot-1`），**不返回 base64** 以避免污染 LLM 上下文。
+后续通过 `analyze_image(image_base64="shot-1")` 引用截图。截图存原始尺寸，hash 基于感知哈希缩略图，
+相同画面二次截图自动标识"无变化"。
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
 | `mode` | enum | ✅ | `fullscreen` / `window` / `region` / `list` |
 | `windowId` | string | ❌ | 窗口 ID（`mode=window` 时需要） |
 | `region` | object | ❌ | `{x, y, width, height}`（`mode=region` 时需要） |
-| `scale` | number | ❌ | 缩放比例 0.1~1.0 |
+| `scale` | number | ❌ | 仅 region 模式生效；全屏/窗口模式缩放在分析时进行 |
 
 ```js
-screenshot({ mode: "fullscreen", scale: 0.5 })
-screenshot({ mode: "list" })                    // 列出窗口
-screenshot({ mode: "window", windowId: "123" }) // 指定窗口
+screenshot({ mode: "fullscreen" })                       // 全屏（存原图）
+screenshot({ mode: "list" })                              // 列出窗口
+screenshot({ mode: "window", windowId: "123" })           // 指定窗口
 screenshot({ mode: "region", region: { x: 0, y: 0, width: 500, height: 300 } })
 ```
 
 ### 🧠 `analyze_image` — 视觉分析
 
-将图片发送给视觉 API 分析。支持多种输入格式：base64、Data URI、本地文件路径、HTTP(S) URL。
+将图片发送给视觉 API 分析，返回文字描述。支持多种输入格式。
+**自动查重**：画面与之前某张完全一致时，直接复用缓存结果，不调视觉 API。
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `image_base64` | string | ✅ | 图片数据 |
+| `image_base64` | string | ✅ | 图片数据，或 screenshot 返回的 `history_id`（如 `shot-1`） |
 | `prompt` | string | ✅ | 分析指令 |
 | `task_type` | enum | ❌ | 任务类型 |
 | `config_name` | string | ❌ | API 配置名 |
 
 ```js
-analyze_image({ image_base64: "...", prompt: "描述这个界面", task_type: "ui" })
+analyze_image({ image_base64: "shot-1", prompt: "描述这个界面", task_type: "ui" })
 analyze_image({ image_base64: "data:image/png;base64,...", prompt: "提取文字", task_type: "ocr" })
 analyze_image({ image_base64: "/path/to/screenshot.png", prompt: "有什么问题？" })
 analyze_image({ image_base64: "https://example.com/screenshot.png", prompt: "分析" })
@@ -240,11 +244,11 @@ analyze_image({ image_base64: "https://example.com/screenshot.png", prompt: "分
 
 ### 📏 `resize_image` — 缩放图片
 
-高分辨率截图缩小后可减少 70%+ token 消耗。
+高分辨率截图缩小后可减少 70%+ token 消耗。支持 `history_id` 引用。
 
 | 参数 | 类型 | 必填 | 说明 |
 |------|------|------|------|
-| `image_base64` | string | ✅ | 原始 base64 |
+| `image_base64` | string | ✅ | 原始 base64 或 screenshot 返回的 `history_id`（如 `shot-1`） |
 | `scale` | number | ✅ | 缩放比例 0.01~1.0 |
 
 ### ⚙️ `get_apis` — 查看配置
@@ -315,22 +319,20 @@ AI: → 继续调整间距...
    → "间距已修复，整体布局正确"
 ```
 
-### 多步对比分析
+### 多步对比分析（无 base64 污染）
 
 ```
-# 改前截屏
-screenshot({ mode: "fullscreen", scale: 0.5 })
-→ 保存 base64_A
+# 改前截屏 → shot-1
+screenshot({ mode: "fullscreen" })
 
 # 执行改动...
 
-# 改后截屏
-screenshot({ mode: "fullscreen", scale: 0.5 })
-→ 保存 base64_B
+# 改后截屏 → shot-2（如画面无变化会提示"完全一致"）
+screenshot({ mode: "fullscreen" })
 
 # 分别分析
-analyze_image({ image_base64: base64_A, prompt: "改前布局", task_type: "ui" })
-analyze_image({ image_base64: base64_B, prompt: "改后布局，列出与改前的差异", task_type: "ui" })
+analyze_image({ image_base64: "shot-1", prompt: "改前布局", task_type: "ui" })
+analyze_image({ image_base64: "shot-2", prompt: "改后布局，列出与改前的差异", task_type: "ui" })
 ```
 
 ### 窗口区域精细分析
@@ -338,7 +340,18 @@ analyze_image({ image_base64: base64_B, prompt: "改后布局，列出与改前�
 ```
 # 只关注屏幕某区域——节省 token 且聚焦目标
 screenshot({ mode: "region", region: { x: 100, y: 200, width: 600, height: 400 } })
-→ analyze_image({ image_base64: "...", prompt: "这个弹窗有什么选项？" })
+→ analyze_image({ image_base64: "shot-1", prompt: "这个弹窗有什么选项？" })
+```
+
+### 画面无变化时自动跳过
+
+```
+# 连续两次截图同一窗口（内容未变时）
+screenshot({ mode: "window", windowId: "123" })   → shot-1: 正常截图
+screenshot({ mode: "window", windowId: "123" })   → shot-2: 画面与 shot-1 完全一致，无变化
+
+# 再次分析同一画面时自动复用缓存
+analyze_image({ image_base64: "shot-2", ... })    → 复用 shot-1 的分析结果，不调 API
 ```
 
 ---
@@ -425,7 +438,7 @@ lmvts/
 │       ├── logger.ts              # 日志系统（stderr + 文件）
 │       ├── retry.ts               # 重试机制（指数退避）
 │       ├── helpers.ts             # 工具函数
-│       └── history.ts             # 截图历史管理
+│       └── history.ts             # 截图历史管理含感知哈希比对 + 缓存
 └── dist/                          # 编译输出
 ```
 
@@ -482,7 +495,7 @@ A: 检查视觉 API 是否可用，运行 `get_apis` 查看配置状态。默认
 A: 设置 `VISION_PROVIDER` + 对应 API Key 即可，无需重启 MCP 服务。
 
 **Q: 截图尺寸太大，token 消耗高？**
-A: 使用 `scale` 参数缩小截图，如 `scale: 0.3` 可减少约 90% 体积。或先用 `resize_image` 缩放。
+A: 截图存原图（保精度），缩放只在送视觉 API 时进行。`observe` 默认 scale=0.5 可平衡清晰度和消耗。也可先用 `resize_image("shot-1", scale=0.3)` 缩放后再分析。相同画面自动复用缓存，不重复消耗。
 
 **Q: 支持哪些 MCP 客户端？**
 A: 所有支持 MCP 协议的客户端均可使用。stdio 模式下通过标准输入输出通信，HTTP 模式下通过 REST API 通信。
