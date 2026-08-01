@@ -21,11 +21,12 @@ export function withRetry<T>(
         return await fn(...args);
       } catch (error: any) {
         // 4xx 错误不重试（429/408 除外）
-        if (axios.isAxiosError(error) && error.response?.status) {
-          const status = error.response.status;
-          if (status >= 400 && status < 500 && status !== 429 && status !== 408) {
-            throw error;
-          }
+        // 兼容两类错误来源：自定义 HttpStatusError（vision.ts 的 fetchWithTimeout）与 axios 错误
+        const status =
+          error?.statusCode ??
+          (axios.isAxiosError(error) ? error.response?.status : undefined);
+        if (typeof status === "number" && status >= 400 && status < 500 && status !== 429 && status !== 408) {
+          throw error;
         }
 
         if (attempt === maxRetries) throw error;

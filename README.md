@@ -4,7 +4,7 @@
   <img src="https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey" alt="Platform">
   <img src="https://img.shields.io/badge/MCP-Server-orange" alt="MCP Server">
   <img src="https://img.shields.io/badge/transport-stdio%20%7C%20http-brightgreen" alt="Transport">
-  <img src="https://img.shields.io/badge/providers-14%20presets-purple" alt="14 Providers">
+  <img src="https://img.shields.io/badge/providers-13%20presets-purple" alt="13 Providers">
 </p>
 
 <h1 align="center">📷 lmvts</h1>
@@ -62,7 +62,7 @@ AI → observe({ prompt: "代码错误？", target: "VS Code", task_type: "debug
 | 特性 | 说明 |
 |------|------|
 | 🛡️ **图片不给 LLM** | 截图只发给外部视觉 API，AI 只接收文字描述，数据安全 |
-| 🔌 **14 家供应商预设** | 国内外主流视觉 API 一键切换，无需改配置 |
+| 🔌 **13 家预设供应商 + 自定义预留** | 国内外主流视觉 API 一键切换，无需改配置 |
 | 🎯 **任务感知分析** | `task_type` 自动优化压缩策略 + 追加专业提示词 |
 | 🖼️ **智能图片处理** | sharp 引擎：自动压缩、长图裁剪、SSRF 防护、LRU 缓存 |
 | 🧠 **画面查重免 API** | 感知哈希比对，相同画面自动复用缓存，不浪费 API 调用 |
@@ -90,6 +90,13 @@ node dist/index.js
 
 # HTTP 模式（远程部署 / Web 客户端）
 node dist/index.js --http --port=3100
+
+# HTTP 模式 + Token 鉴权（推荐公网部署时使用，请求需带 Authorization: Bearer <token>）
+node dist/index.js --http --port=3100 --token=my-secret-token
+# 或环境变量: LMVTS_TOKEN=my-secret-token
+
+# CORS：仅显式配置 --origin 时才会下发跨域头（默认同源收紧）
+node dist/index.js --http --origin=https://your-app.com
 ```
 
 ### 注册到 MCP 客户端
@@ -116,7 +123,7 @@ claude mcp add lmvts --scope user -- node /绝对路径/to/lmvts/dist/index.js
 
 ## 🔌 供应商配置
 
-lmvts 支持 14 家预设供应商 + 自定义预留，全部使用 OpenAI 兼容格式。
+lmvts 支持 13 家预设供应商 + 1 个自定义预留，全部使用 OpenAI 兼容格式。
 
 ### 一键切换
 
@@ -132,7 +139,7 @@ export DASHSCOPE_API_KEY=sk-xxx
 |--------|---------|----------|
 | **local-llama** ⭐默认 | — | auto（当前加载的模型） |
 | **OpenAI** | `OPENAI_API_KEY` | gpt-4o |
-| **DeepSeek** | `DEEPSEEK_API_KEY` | deepseek-vl2 |
+| **DeepSeek** | `DEEPSEEK_API_KEY` | auto（服务端默认，需显式设 `MODEL_NAME`） |
 | **OpenRouter** | `OPENROUTER_API_KEY` | openai/gpt-4o |
 | **Together AI** | `TOGETHER_API_KEY` | Llama-3.2-90B-Vision |
 | **Groq** | `GROQ_API_KEY` | llama-3.2-90b-vision-preview |
@@ -140,9 +147,9 @@ export DASHSCOPE_API_KEY=sk-xxx
 | **智谱 GLM** 🇨🇳 | `ZHIPU_API_KEY` | glm-4.6v |
 | **硅基流动** 🇨🇳 | `SILICONFLOW_API_KEY` | deepseek-ai/DeepSeek-OCR |
 | **阿里 Qwen** 🇨🇳 | `DASHSCOPE_API_KEY` | qwen3-vl-flash |
-| **火山引擎 Doubao** 🇨🇳 | `VOLCENGINE_API_KEY` | doubao-seed-1-6-flash |
-| **腾讯混元** 🇨🇳 | `HUNYUAN_API_KEY` | hunyuan-t1-vision |
-| **月之暗面 Moonshot** 🇨🇳 | `MOONSHOT_API_KEY` | moonshot-v1-vision-preview |
+| **火山引擎 Doubao** 🇨🇳 | `VOLCENGINE_API_KEY` | doubao-seed-1-6-flash-250828 |
+| **腾讯混元** 🇨🇳 | `HUNYUAN_API_KEY` | hunyuan-t1-vision-20250916 |
+| **月之暗面 Moonshot** 🇨🇳 | `MOONSHOT_API_KEY` | moonshot-v1-8k-vision-preview |
 | **自定义** 🛠️ | `CUSTOM_API_KEY` + `CUSTOM_BASE_URL` | 自定义 |
 
 ### 自定义端点
@@ -191,7 +198,7 @@ export LMVTS_VISION_CONFIGS='[
 | 参数 | 类型 | 必填 | 默认 | 说明 |
 |------|------|------|------|------|
 | `prompt` | string | ✅ | — | 分析指令 |
-| `target` | string | ❌ | `"screen"` | 全屏 或 窗口标题关键词（如 `"VS Code"`） |
+| `target` | string | ❌ | `"screen"` | `screen`/`fullscreen`=全屏，或窗口标题关键词（如 `"VS Code"`） |
 | `scale` | number | ❌ | `0.5` | 截图缩放比例 |
 | `task_type` | enum | ❌ | `"auto"` | 任务类型（见下方） |
 | `config_name` | string | ❌ | — | 指定 API 配置 |
@@ -241,6 +248,14 @@ analyze_image({ image_base64: "data:image/png;base64,...", prompt: "提取文字
 analyze_image({ image_base64: "/path/to/screenshot.png", prompt: "有什么问题？" })
 analyze_image({ image_base64: "https://example.com/screenshot.png", prompt: "分析" })
 ```
+
+> **本地文件访问白名单**：出于安全考虑，仅允许读取当前工作目录下的图片文件。
+> 可通过环境变量 `LMVTS_ALLOWED_DIRS`（路径分隔符分隔）扩展白名单：
+>
+> ```bash
+> export LMVTS_ALLOWED_DIRS="/data/images;C:\Users\me\pics"
+> ```
+> 白名单外的路径（含用户主目录）会被拒绝。
 
 ### 📏 `resize_image` — 缩放图片
 
@@ -398,7 +413,7 @@ claude mcp add lmvts --scope user \
 | 协议 | 标准输入/输出 | StreamableHTTP |
 | 适用场景 | 桌面 MCP 客户端 | 远程部署、Web 应用 |
 | 典型客户端 | Claude Code / Continue.dev / Cline | 自定义 Web 客户端 |
-| 安全性 | 本地进程，无需鉴权 | 需自行管理网络访问 |
+| 安全性 | 本地进程，无需鉴权 | 支持 `--token`/`LMVTS_TOKEN` 鉴权；未配置时仅建议本机/内网使用 |
 
 ---
 
@@ -431,7 +446,7 @@ lmvts/
 ├── src/
 │   ├── index.ts                   # MCP Server 主入口
 │   └── lib/
-│       ├── vision.ts              # 多供应商视觉 API 抽象层（14 家预设）
+│       ├── vision.ts              # 多供应商视觉 API 抽象层（13 家预设 + 自定义）
 │       ├── image.ts               # 智能图片处理（sharp）
 │       ├── screenshot.ts          # 跨平台截图（Win/Mac/Linux）
 │       ├── task.ts                # Task Type 系统

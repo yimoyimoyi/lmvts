@@ -33,11 +33,14 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import http from "http";
+import { randomUUID, timingSafeEqual } from "crypto";
 
 import {
   capture,
   listWindows,
   cleanupTemp,
+  cleanupStaleTemp,
+  saveTemp,
   resizePng,
   resizeAndCropPng,
   getImageSize,
@@ -92,7 +95,7 @@ const ResizeImageArgs = z.object({
 const ObserveArgs = z.object({
   prompt: z.string().min(1, "prompt 不能为空"),
   target: z.string().optional().default("screen")
-    .describe("观察目标。screen=全屏，或窗口标题关键词如 'VS Code'"),
+    .describe("观察目标。screen/fullscreen=全屏，或窗口标题关键词如 'VS Code'"),
   config_name: z.string().optional(),
   scale: z.number().min(0.1).max(1.0).optional().default(0.5),
   task_type: z.enum(["auto", "general", "ocr", "ui", "debug", "describe"]).optional()
@@ -103,12 +106,19 @@ const GetApisArgs = z.object({});
 
 // ──── 创建 MCP Server ────
 
-const server = new Server(
-  { name: "lmvts", version: SERVER_VERSION, description: "LLM Visual Tool Server —— 截图 + 多供应商视觉 API 分析" },
-  { capabilities: { tools: {}, resources: {} } }
-);
+/**
+ * 创建 MCP Server 实例（含全部请求处理器）
+ *
+ * HTTP 模式下每个客户端会话创建独立实例（StreamableHTTP 协议要求）；
+ * stdio 模式下只创建一次。
+ */
+function createMcpServer(): Server {
+  const server = new Server(
+    { name: "lmvts", version: SERVER_VERSION, description: "LLM Visual Tool Server —— 截图 + 多供应商视觉 API 分析" },
+    { capabilities: { tools: {}, resources: {} } }
+  );
 
-// ──── 工具定义 ────
+  // ──── 工具定义 ────
 
 const TOOLS: Tool[] = [
   {
@@ -164,7 +174,7 @@ const TOOLS: Tool[] = [
       type: "object",
       properties: {
         prompt: { type: "string", description: "分析指令" },
-        target: { type: "string", description: "screen 或窗口标题关键词" },
+        target: { type: "string", description: "screen/fullscreen=全屏，或窗口标题关键词" },
         config_name: { type: "string", description: "API 配置名" },
         scale: { type: "number", description: "截图缩放比例" },
         task_type: { type: "string", enum: ["auto", "general", "ocr", "ui", "debug", "describe"],
@@ -198,7 +208,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       default: return { content: [{ type: "text", text: `未知工具: ${name}` }], isError: true };
     }
   } catch (err: any) {
-    const msg = sanitizeError(err.message || String(err));
+    const msg = sanitizeError(err?.message ?? String(err ?? ""));
     logger.error(`工具 ${name} 执行失败`, { error: msg });
     // 错误消息已自带格式时（如 HTTP 状态码友好提示），不加前缀
     const display = /^[❌🔥⚠️]/.test(msg) ? msg : `工具 ${name} 执行失败: ${msg}`;
@@ -272,13 +282,18 @@ server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
   throw new Error(`未知资源: ${uri}`);
 });
 
+  return server;
+}
+
 // ──── 工具实现 ────
 
 /**
- * 解析图片输入：支持 history_id（shot-N）引用，返回实际 base64
+ * 解析图片输入：支持 history_id（shot-N / history://shot-N）引用，返回实际 base64
  * 避免在 LLM 上下文间传递大段 base64 数据
+ *
+ * @returns { data, id? } data 为实际图片数据；id 为命中的历史条目 ID（供缓存分析结果）
  */
-function resolveImageInput(input: string): string {
+function resolveImageInput(input: string): { data: string; id?: string } {
   // 格式: "shot-1" 或 "history://shot-1"
   let id: string | null = null;
   if (/^shot-\d+$/.test(input)) {
@@ -293,12 +308,12 @@ function resolveImageInput(input: string): string {
       throw new Error(`截图历史记录 ${id} 不存在。使用 screenshot 截图后可通过此 ID 引用。`);
     }
     if (!entry.base64) {
-      throw new Error(`截图历史记录 ${id} 的 base64 数据已过期（仅保留最近 3 条），请重新截图。`);
+      throw new Error(`截图历史记录 ${id} 的 base64 数据已过期（仅保留最近 ${history.base64Keep} 条），请重新截图。`);
     }
-    return entry.base64;
+    return { data: entry.base64, id };
   }
 
-  return input;
+  return { data: input };
 }
 
 async function handleScreenshot(rawArgs: Record<string, any>) {
@@ -321,8 +336,10 @@ async function handleScreenshot(rawArgs: Record<string, any>) {
     const fullBuf = Buffer.from(full.base64, "base64");
     const scale = args.scale ?? 1.0;
     const cropped = await resizeAndCropPng(fullBuf, scale, args.region.x, args.region.y, args.region.width, args.region.height);
+    // 裁剪结果落盘为真实临时文件，filePath 与实际内容保持一致
+    const filePath = await saveTemp(cropped);
     result = {
-      filePath: full.filePath.replace(/\.png$/, "-region.png"),
+      filePath,
       base64: cropped.toString("base64"),
       width: Math.round(args.region.width * scale),
       height: Math.round(args.region.height * scale),
@@ -369,8 +386,8 @@ async function handleAnalyzeImage(rawArgs: Record<string, any>) {
   const args = AnalyzeImageArgs.parse(rawArgs);
   const taskType = resolveTaskType(args.task_type as TaskType | undefined, args.prompt);
 
-  // 解析历史引用（shot-N），避免 LLM 上下文间传递大段 base64
-  const imageInput = resolveImageInput(args.image_base64);
+  // 解析历史引用（shot-N / history://shot-N），避免 LLM 上下文间传递大段 base64
+  const { data: imageInput, id: refId } = resolveImageInput(args.image_base64);
 
   // 像素 hash 查重 —— 画面与之前某张完全一致时复用缓存，不调 API
   const hash = await computePixelHash(imageInput).catch(() => undefined);
@@ -393,10 +410,9 @@ async function handleAnalyzeImage(rawArgs: Record<string, any>) {
   const { client } = resolveConfig();
   const content = await analyzeImageWithRetry(client, prepared.data, fullPrompt);
 
-  // 分析结果缓存：如果输入是历史引用，缓存到该条目
-  const isHistoryRef = /^shot-\d+$/i.test(args.image_base64);
-  if (isHistoryRef) {
-    history.updateAnalysis(args.image_base64, content);
+  // 分析结果缓存：历史引用（含 history:// 前缀）直接缓存到对应条目
+  if (refId) {
+    history.updateAnalysis(refId, content);
   } else if (hash) {
     // 非引用输入（如直接传 base64），也尝试缓存到匹配 hash 的条目
     const match = history.getAll().find((e) => e.hash === hash);
@@ -410,7 +426,7 @@ async function handleAnalyzeImage(rawArgs: Record<string, any>) {
 async function handleResizeImage(rawArgs: Record<string, any>) {
   const args = ResizeImageArgs.parse(rawArgs);
   // 解析历史引用
-  const imageInput = resolveImageInput(args.image_base64);
+  const { data: imageInput } = resolveImageInput(args.image_base64);
   const buf = Buffer.from(imageInput, "base64");
   const resized = await resizePng(buf, args.scale);
   const { width, height } = getImageSize(resized);
@@ -435,10 +451,11 @@ async function handleObserve(rawArgs: Record<string, any>) {
   const args = ObserveArgs.parse(rawArgs);
   const taskType = resolveTaskType(args.task_type as TaskType | undefined, args.prompt);
   const target = args.target?.toLowerCase().trim() || "screen";
+  const isFullscreen = target === "screen" || target === "fullscreen";
 
-  // 截图
+  // 截图（"screen" 与 "fullscreen" 均为全屏；其余按窗口标题匹配）
   let shotResult: CaptureResult;
-  if (target === "screen") {
+  if (isFullscreen) {
     shotResult = await capture({ mode: "fullscreen" });
   } else {
     const wins = await listWindows();
@@ -459,7 +476,7 @@ async function handleObserve(rawArgs: Record<string, any>) {
     if (cached) {
       history.add({
         filePath: shotResult.filePath, width: shotResult.width, height: shotResult.height,
-        bounds: shotResult.bounds, mode: target === "screen" ? "fullscreen" : "window",
+        bounds: shotResult.bounds, mode: isFullscreen ? "fullscreen" : "window",
         base64: shotResult.base64, hash,
       });
       const text = `🔍 画面无变化（与 ${cached.id} 完全一致），复用上次分析结果：\n\n${cached.cachedAnalysis}`;
@@ -493,14 +510,14 @@ async function handleObserve(rawArgs: Record<string, any>) {
   // 记录历史 + 缓存分析结果（存原图，缩放只在送 API 时做）
   const entry = history.add({
     filePath: shotResult.filePath, width: shotResult.width, height: shotResult.height,
-    bounds: shotResult.bounds, mode: target === "screen" ? "fullscreen" : "window",
+    bounds: shotResult.bounds, mode: isFullscreen ? "fullscreen" : "window",
     base64: shotResult.base64, hash,
   });
   if (entry && content) {
     history.updateAnalysis(entry.id, content);
   }
 
-  const text = `🔍 观察结果（目标: ${target === "screen" ? "全屏" : target}，供应商: ${client.name}, 模型: ${client.model}, 任务: ${taskType}）：\n\n${content}`;
+  const text = `🔍 观察结果（目标: ${isFullscreen ? "全屏" : target}，供应商: ${client.name}, 模型: ${client.model}, 任务: ${taskType}）：\n\n${content}`;
   return { content: [{ type: "text", text }] };
 }
 
@@ -533,45 +550,146 @@ function parseArgs() {
     args.find((a) => a.startsWith("-p="))?.split("=")[1] ||
     process.env.LMVTS_PORT || "3100";
   const port = parseInt(portStr, 10);
-  const allowedOrigin = args.find((a) => a.startsWith("--origin="))?.split("=")[1] || "*";
-  return { useHttp, port, allowedOrigin };
+  // CORS：仅在显式配置 --origin 时下发（默认同源，收紧跨域）
+  const allowedOrigin = args.find((a) => a.startsWith("--origin="))?.split("=")[1];
+  // 鉴权：--token 参数或 LMVTS_TOKEN 环境变量（配置后 HTTP 请求需带 Authorization: Bearer <token>）
+  const token = args.find((a) => a.startsWith("--token="))?.split("=")[1] || process.env.LMVTS_TOKEN || "";
+  return { useHttp, port, allowedOrigin, token };
 }
 
 async function startStdio() {
+  const server = createMcpServer();
   const transport = new StdioServerTransport();
   await server.connect(transport);
   logger.info(`MCP Server v${SERVER_VERSION} (stdio) 已启动`);
 }
 
-async function startHttp(port: number, allowedOrigin: string) {
-  const transport = new StreamableHTTPServerTransport({});
+/**
+ * HTTP 模式 —— 按客户端会话管理独立 transport
+ *
+ * StreamableHTTP 协议要求每个客户端会话创建独立的
+ * StreamableHTTPServerTransport 实例；多客户端同时连接时共享
+ * 单一实例会发生状态冲突、消息串扰（stateless 模式第二个请求即报错）。
+ *
+ * 会话生命周期：
+ *   - 首次请求（无 mcp-session-id）→ 创建新会话（sessionIdGenerator 生成 ID）
+ *   - 后续请求（带 mcp-session-id）→ 路由到对应会话的 transport
+ *   - transport 关闭（onclose）→ 从会话 Map 移除
+ */
+async function startHttp(port: number, allowedOrigin: string | undefined, token: string) {
+  const sessions = new Map<string, { server: Server; transport: StreamableHTTPServerTransport }>();
+
   const httpServer = http.createServer(async (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+    // CORS：仅在显式配置 --origin 时下发
+    if (allowedOrigin) {
+      res.setHeader("Access-Control-Allow-Origin", allowedOrigin);
+    }
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+
+    // OPTIONS 预检请求先放行（浏览器 CORS 预检不带 Authorization）
     if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+
+    // 鉴权：配置了 token 时校验 Bearer token（恒时比较，防时序攻击）
+    if (token && !isAuthorized(req.headers.authorization, token)) {
+      res.writeHead(401, { "Content-Type": "application/json", "WWW-Authenticate": "Bearer" });
+      res.end(JSON.stringify({ error: "未授权：缺少或无效的 Authorization Bearer token" }));
+      return;
+    }
+
+    const sessionId = req.headers["mcp-session-id"] as string | undefined;
+
+    // 带 sessionId 的请求 → 路由到对应会话
+    if (sessionId) {
+      const sess = sessions.get(sessionId);
+      if (!sess) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: `会话不存在或已过期: ${sessionId}` }));
+        return;
+      }
+      try {
+        await sess.transport.handleRequest(req, res);
+      } catch (err: any) {
+        if (!res.headersSent) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: err?.message || "Internal Server Error" }));
+        }
+      }
+      return;
+    }
+
+    // 无 sessionId → 新会话（initialize 请求）
+    const server = createMcpServer();
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: (id) => {
+        sessions.set(id, { server, transport });
+        logger.info(`HTTP 会话已建立: ${id}`);
+      },
+    });
+    transport.onclose = () => {
+      if (transport.sessionId) sessions.delete(transport.sessionId);
+    };
     try {
+      await server.connect(transport);
       await transport.handleRequest(req, res);
     } catch (err: any) {
       if (!res.headersSent) {
         res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: err.message || "Internal Server Error" }));
+        res.end(JSON.stringify({ error: err?.message || "Internal Server Error" }));
       }
     }
   });
-  await server.connect(transport);
-  httpServer.listen(port, () => {
-    logger.info(`MCP Server v${SERVER_VERSION} (HTTP) 已启动 → http://localhost:${port}`);
+
+  // listen 的错误（如端口被占用 EACCES）不会触发 main().catch；
+  // 启动失败属于致命错误，应退出进程而不是静默挂起。
+  // 注意：error 监听器必须先注册（部分平台 listen 错误以异步 error 事件发出），
+  // 同时用 try/catch 兜住同步抛出（Windows 上 EACCES 为同步抛出）。
+  httpServer.on("error", (err: any) => {
+    logger.error("HTTP 服务启动失败", { error: err?.message });
+    process.exit(1);
   });
-  const shutdown = async () => { await cleanupTemp(); await transport.close(); httpServer.close(); process.exit(0); };
+  try {
+    httpServer.listen(port, () => {
+      logger.info(
+        `MCP Server v${SERVER_VERSION} (HTTP) 已启动 → http://localhost:${port}` +
+        (token ? "（已启用 Token 鉴权）" : "（未启用鉴权，仅建议本机/内网使用）")
+      );
+    });
+  } catch (err: any) {
+    logger.error("HTTP 服务启动失败", { error: err?.message });
+    process.exit(1);
+  }
+
+  const shutdown = async () => {
+    await cleanupTemp();
+    for (const { transport } of sessions.values()) {
+      try { await transport.close(); } catch { /* 忽略 */ }
+    }
+    sessions.clear();
+    httpServer.close();
+    process.exit(0);
+  };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }
 
+/** 恒时比较校验 Bearer token，防时序攻击 */
+function isAuthorized(header: string | undefined, expected: string): boolean {
+  if (!header) return false;
+  const match = header.match(/^Bearer\s+(.+)$/i);
+  if (!match) return false;
+  const actual = match[1].trim();
+  if (actual.length !== expected.length) return false;
+  return timingSafeEqual(Buffer.from(actual), Buffer.from(expected));
+}
+
 async function main() {
-  const { useHttp, port, allowedOrigin } = parseArgs();
+  const { useHttp, port, allowedOrigin, token } = parseArgs();
+  // 启动时清理上次进程（强杀/崩溃）残留的临时截图目录
+  await cleanupStaleTemp();
   if (useHttp) {
-    await startHttp(port, allowedOrigin);
+    await startHttp(port, allowedOrigin, token);
   } else {
     await startStdio();
     process.on("SIGINT", async () => { await cleanupTemp(); process.exit(0); });
@@ -579,14 +697,14 @@ async function main() {
   }
 }
 
-// 全局异常
+// 全局异常兜底：记录日志但不退出进程
+// 单次请求的偶发异常不应杀死整个 MCP 服务（客户端连接会中断）；
+// 启动失败等致命错误已由 main().catch 处理
 process.on("uncaughtException", (err) => {
-  logger.error("未捕获异常", { error: err.message, stack: err.stack });
-  process.exit(1);
+  logger.error("未捕获异常", { error: err?.message, stack: err?.stack });
 });
 process.on("unhandledRejection", (reason) => {
   logger.error("未处理 Promise 拒绝", { reason });
-  process.exit(1);
 });
 
 main().catch((err) => {

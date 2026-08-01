@@ -613,13 +613,54 @@ const tempDirs: string[] = [];
 
 /**
  * 保存 Buffer 到临时文件
+ * 目录前缀带 PID，便于启动时识别并清理其他进程残留的临时目录
  */
-async function saveTemp(buf: Buffer): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "lmvts-"));
+export async function saveTemp(buf: Buffer): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), `lmvts-${process.pid}-`));
   const filePath = join(dir, `screenshot-${Date.now()}.png`);
   await writeFile(filePath, buf);
   tempDirs.push(dir);
   return filePath;
+}
+
+/**
+ * 启动时清理残留的临时截图目录
+ *
+ * 进程被强杀（SIGKILL）或崩溃时，process.on("exit") 清理不会执行，会残留
+ * `lmvts-<pid>-*` 目录。本函数在启动时调用：
+ *   - 删除前缀 PID 不等于当前进程的目录（其他进程的残留）
+ *   - mtime 兜底：超过 24h 的目录一律删除（覆盖 PID 复用场景）
+ * 当前进程活跃使用的目录（前缀 PID 相同且刚创建）绝不会被误删。
+ */
+export async function cleanupStaleTemp(): Promise<void> {
+  const { readdir } = await import("fs/promises");
+  let names: string[];
+  try {
+    names = await readdir(tmpdir());
+  } catch {
+    return;
+  }
+
+  const now = Date.now();
+  const staleMs = 24 * 60 * 60 * 1000; // 24 小时
+  for (const name of names) {
+    if (!name.startsWith("lmvts-")) continue;
+    const dir = join(tmpdir(), name);
+
+    // 解析前缀中的 PID（格式: lmvts-<pid>-<random>）
+    const pidMatch = name.match(/^lmvts-(\d+)-/);
+    if (pidMatch && pidMatch[1] === String(process.pid)) continue; // 本进程的目录，跳过
+
+    try {
+      const { stat } = await import("fs/promises");
+      const st = await stat(dir);
+      if (now - st.mtimeMs > staleMs) {
+        await rm(dir, { recursive: true, force: true });
+      }
+    } catch {
+      // 目录不存在或无法访问，忽略
+    }
+  }
 }
 
 /**

@@ -12,14 +12,14 @@
  *       （可选）智能裁剪为多 tile
  */
 
-import { readFile, stat } from "fs/promises";
+import { readFile, stat, realpath } from "fs/promises";
 import { createHash } from "crypto";
-import { resolve, normalize } from "path";
-import { homedir } from "os";
+import { resolve, normalize, sep, delimiter } from "path";
 import axios from "axios";
 import sharp from "sharp";
 import { isUrl } from "./helpers.js";
 import { logger } from "./logger.js";
+import ipaddr from "ipaddr.js";
 
 // ──── 常量 ────
 
@@ -121,19 +121,42 @@ function cacheKey(source: string, opts?: ImageProcessOptions): string {
 
 // ──── SSRF 防护 ────
 
+/**
+ * 判断 IP 是否为内网/保留地址（含 IPv6）
+ *
+ * 使用 ipaddr.js 统一解析，覆盖：
+ *   - IPv4: 环回、私有段、链路本地、CGNAT、组播、广播、0.0.0.0
+ *   - IPv6: ::1、IPv4-mapped（::ffff:a.b.c.d 自动解包）、ULA fc00::/7、
+ *           链路本地 fe80::、组播 ff00::、未指定 ::、文档地址 2001:db8::、
+ *           6to4/Teredo 内嵌私有地址
+ */
 function isPrivateIP(ip: string): boolean {
-  if (ip === "::1" || ip === "127.0.0.1") return true;
-  if (ip.startsWith("fc") || ip.startsWith("fd")) return true;
-  const parts = ip.split(".");
-  if (parts.length !== 4) return false;
-  const [a, b] = [parseInt(parts[0]), parseInt(parts[1])];
-  if (a === 0 || a === 127 || a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
-  if (a >= 224) return true;
-  return false;
+  try {
+    const addr = ipaddr.parse(ip.trim());
+    // IPv4-mapped IPv6（::ffff:10.0.0.1）解包为 IPv4 后统一判断
+    if (addr instanceof ipaddr.IPv6 && addr.isIPv4MappedAddress()) {
+      return isPrivateIPv4(addr.toIPv4Address());
+    }
+    const range = addr.range();
+    const blocked = [
+      "loopback", "linkLocal", "uniqueLocal", "multicast",
+      "unspecified", "private", "carrierGradeNat",
+      "6to4", "teredo", "documentation",
+    ];
+    return blocked.includes(range);
+  } catch {
+    // 解析失败（畸形地址）视为不可信，拒绝
+    return true;
+  }
+}
+
+/** IPv4 私有/保留地址判断（ipaddr.js 已封装 IPv4 段，此处处理解包后的地址） */
+function isPrivateIPv4(addr: ipaddr.IPv4): boolean {
+  const range = addr.range();
+  return [
+    "loopback", "linkLocal", "private", "carrierGradeNat",
+    "multicast", "unspecified", "broadcast",
+  ].includes(range);
 }
 
 // ──── 加载图片 ────
@@ -184,16 +207,31 @@ async function fetchRemoteImage(url: string): Promise<ImageLoadResult> {
   logger.info("正在拉取远程图片", { url });
 
   const parsed = new URL(url);
-  // SSRF 防护：检查是否内网地址
-  const isIP = /^[\d.]+$/.test(parsed.hostname);
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, ""); // 去掉 IPv6 字面量的方括号
   const { lookup } = await import("dns/promises");
-  const resolvedIP = isIP ? parsed.hostname : (await lookup(parsed.hostname)).address;
-  if (isPrivateIP(resolvedIP)) {
-    throw new Error("远程图片指向内网地址，已拒绝（SSRF 防护）");
+
+  // SSRF 防护：检查是否内网地址（域名解析出的所有地址任一命中即拒绝）
+  const net = await import("net");
+  let resolvedIPs: string[];
+  if (net.isIP(hostname) !== 0) {
+    resolvedIPs = [hostname]; // IP 字面量（IPv4/IPv6）
+  } else {
+    const records = await lookup(hostname, { all: true });
+    resolvedIPs = records.map((r) => r.address);
+    if (resolvedIPs.length === 0) {
+      throw new Error(`无法解析主机名: ${hostname}`);
+    }
+  }
+  for (const ip of resolvedIPs) {
+    if (isPrivateIP(ip)) {
+      throw new Error(`远程图片指向内网地址 ${ip}，已拒绝（SSRF 防护）`);
+    }
   }
 
+  // 固定使用第一个解析地址发起请求，避免 DNS 重绑（TOCTOU）
+  const resolvedIP = resolvedIPs[0];
   const lookupFn: any = (_host: string, _opts: any, cb: any) =>
-    cb(null, { address: resolvedIP, family: 4 });
+    cb(null, { address: resolvedIP, family: net.isIP(resolvedIP) === 6 ? 6 : 4 });
 
   try {
     const resp = await axios.get(url, {
@@ -220,13 +258,22 @@ async function fetchRemoteImage(url: string): Promise<ImageLoadResult> {
 
 async function loadLocalFile(filePath: string): Promise<ImageLoadResult> {
   // 安全校验：检查路径是否在允许范围内
+  // 白名单：当前工作目录 + 环境变量 LMVTS_ALLOWED_DIRS（分隔符分隔的额外目录）
   const resolved = resolve(filePath);
-  const allowedDirs = [process.cwd(), homedir()].map((d) => normalize(d).toLowerCase());
-  const realPath = normalize(resolved).toLowerCase();
-  const isAllowed = allowedDirs.some((d) => realPath.startsWith(d.toLowerCase()));
+  const allowedDirs = [process.cwd()]
+    .concat(process.env.LMVTS_ALLOWED_DIRS?.split(delimiter).filter(Boolean) ?? [])
+    .map((d) => normalize(d).toLowerCase());
+
+  // 用 realpath 解析符号链接/junction，防止指向白名单外目录的绕过
+  // 文件不存在时 realpath 抛 ENOENT，回落到 resolve 结果，由下方 stat 报"文件不存在"
+  const realPath = normalize(await realpath(resolved).catch(() => resolved)).toLowerCase();
+  // 使用路径分隔符边界判断，避免前缀绕过（如 /home/user 误匹配 /home/user2）
+  const isAllowed = allowedDirs.some((d) =>
+    realPath === d || realPath.startsWith(d + sep.toLowerCase())
+  );
 
   if (!isAllowed) {
-    throw new Error("禁止访问指定路径以外的文件");
+    throw new Error("禁止访问指定路径以外的文件（白名单: 工作目录或 LMVTS_ALLOWED_DIRS 配置的目录）");
   }
 
   let stats;

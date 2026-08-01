@@ -53,23 +53,24 @@ observe({ prompt: "界面改动是否生效？列出所有可见变化", task_ty
 ### 多步对比
 
 ```
-# 改前截图
-screenshot({ mode: "fullscreen", scale: 0.5 })
-→ 保存 base64_A
+# 改前截图（返回 history_id，不返回 base64）
+screenshot({ mode: "fullscreen" })
+→ 得到 shot-1
 
 # 执行改动...
 
 # 改后截图
-screenshot({ mode: "fullscreen", scale: 0.5 })
-→ 保存 base64_B
+screenshot({ mode: "fullscreen" })
+→ 得到 shot-2
 
-# 分别分析对比
-analyze_image({ image_base64: base64_A, prompt: "描述改前布局" })
-analyze_image({ image_base64: base64_B, prompt: "描述改后布局，与改前有何不同" })
+# 分别分析对比（画面与之前一致时自动复用缓存，不重复调 API）
+analyze_image({ image_base64: "shot-1", prompt: "描述改前布局", task_type: "ui" })
+analyze_image({ image_base64: "shot-2", prompt: "描述改后布局，与改前有何不同", task_type: "ui" })
 ```
 
 ## 注意事项
 
 - 配合 `task_type: "ui"` 可获得更准确的界面分析
-- 复杂度较高时可先用 scale=0.5 缩放，节省 token
+- 截图 base64 仅在内存保留最近 3 条（可用环境变量 `LMVTS_HISTORY_BASE64_KEEP` 调高），多步对比控制在 3 张内并尽早分析
+- 需要控制分辨率时用 `observe` 的 `scale` 参数（默认 0.5）或 `resize_image` 缩放，节省 token
 - 只关注改动的区域时用 `region` 模式截图，减少分析噪音

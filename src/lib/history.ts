@@ -35,8 +35,14 @@ export interface HistoryEntry {
 class ScreenshotHistoryManager {
   private entries: HistoryEntry[] = [];
   private maxEntries = 100;
-  private base64KeepCount = 3;
+  /** 保留 base64 的条数，可通过环境变量 LMVTS_HISTORY_BASE64_KEEP 配置（默认 3） */
+  private base64KeepCount = Math.max(1, parseInt(process.env.LMVTS_HISTORY_BASE64_KEEP || "3", 10) || 3);
   private counter = 0;
+
+  /** 当前配置的 base64 保留条数（供错误提示使用） */
+  get base64Keep(): number {
+    return this.base64KeepCount;
+  }
 
   /**
    * 添加一条截图记录

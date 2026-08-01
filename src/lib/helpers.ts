@@ -11,16 +11,3 @@ export function isUrl(s: string): boolean {
     return false;
   }
 }
-
-/** 创建 MCP 成功响应 */
-export function successResponse(text: string) {
-  return { content: [{ type: "text" as const, text }] };
-}
-
-/** 创建 MCP 错误响应 */
-export function errorResponse(message: string) {
-  return {
-    content: [{ type: "text" as const, text: `错误: ${message}` }],
-    isError: true,
-  };
-}

@@ -10,7 +10,7 @@
  *
  * 预设供应商（均为 OpenAI 兼容格式）：
  *   local-llama, openai, deepseek, zhipu, siliconflow,
- *   qwen, volcengine, hunyuan, openrouter, together, grog,
+ *   qwen, volcengine, hunyuan, openrouter, together, groq,
  *   moonshot, github, custom
  */
 
@@ -68,7 +68,9 @@ const PROVIDER_REGISTRY: Record<string, ProviderDef> = {
   },
   deepseek: {
     name: "DeepSeek",
-    defaultModel: "deepseek-vl2",
+    // DeepSeek 官方 API 以文本模型为主，视觉能力存疑，不设默认模型
+    // 使用 DeepSeek 时需显式设置 MODEL_NAME（如 deepseek-chat）
+    defaultModel: "",
     envKey: "DEEPSEEK_API_KEY",
     factory: (c) => new BaseVisionClient(c, { displayName: "DeepSeek" }),
   },
@@ -143,6 +145,22 @@ const PROVIDER_REGISTRY: Record<string, ProviderDef> = {
     factory: (c) => new BaseVisionClient(c, { displayName: "Custom" }),
   },
 };
+
+// ──── 带状态码的错误类型 ────
+
+/**
+ * HTTP 状态码错误 —— 供重试机制判断是否需要重试
+ * （4xx 客户端错误直接抛出，5xx/网络错误才重试）
+ */
+export class HttpStatusError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode: number) {
+    super(message);
+    this.name = "HttpStatusError";
+    this.statusCode = statusCode;
+  }
+}
 
 // ──── OpenAI 兼容基类 ────
 
@@ -221,7 +239,7 @@ class BaseVisionClient implements VisionClient {
         `\n    API 端点: ${baseUrl}`,
         `    模型: ${model || "未指定"}`,
       ].join("\n");
-      throw new Error(msg);
+      throw new HttpStatusError(msg, response.statusCode);
     }
 
     const parsed = JSON.parse(response.body);
