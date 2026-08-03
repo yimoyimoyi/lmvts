@@ -62,7 +62,7 @@ AI → observe({ prompt: "代码错误？", target: "VS Code", task_type: "debug
 | 特性 | 说明 |
 |------|------|
 | 🛡️ **图片不给 LLM** | 截图只发给外部视觉 API，AI 只接收文字描述，数据安全 |
-| 🔌 **13 家预设供应商 + 自定义预留** | 国内外主流视觉 API 一键切换，无需改配置 |
+| 🔌 **14 家预设供应商 + 自定义预留** | 国内外主流视觉 API 一键切换，无需改配置 |
 | 🎯 **任务感知分析** | `task_type` 自动优化压缩策略 + 追加专业提示词 |
 | 🖼️ **智能图片处理** | sharp 引擎：自动压缩、长图裁剪、SSRF 防护、LRU 缓存 |
 | 🧠 **画面查重免 API** | 感知哈希比对，相同画面自动复用缓存，不浪费 API 调用 |
@@ -150,6 +150,7 @@ export DASHSCOPE_API_KEY=sk-xxx
 | **火山引擎 Doubao** 🇨🇳 | `VOLCENGINE_API_KEY` | doubao-seed-1-6-flash-250828 |
 | **腾讯混元** 🇨🇳 | `HUNYUAN_API_KEY` | hunyuan-t1-vision-20250916 |
 | **月之暗面 Moonshot** 🇨🇳 | `MOONSHOT_API_KEY` | moonshot-v1-8k-vision-preview |
+| **小米 MiMo** 🇨🇳 | `MIMO_API_KEY` | mimo-v2.5 |
 | **自定义** 🛠️ | `CUSTOM_API_KEY` + `CUSTOM_BASE_URL` | 自定义 |
 
 ### 自定义端点
@@ -446,7 +447,7 @@ lmvts/
 ├── src/
 │   ├── index.ts                   # MCP Server 主入口
 │   └── lib/
-│       ├── vision.ts              # 多供应商视觉 API 抽象层（13 家预设 + 自定义）
+│       ├── vision.ts              # 多供应商视觉 API 抽象层（14 家预设 + 自定义）
 │       ├── image.ts               # 智能图片处理（sharp）
 │       ├── screenshot.ts          # 跨平台截图（Win/Mac/Linux）
 │       ├── task.ts                # Task Type 系统

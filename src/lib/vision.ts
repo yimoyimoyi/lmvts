@@ -11,7 +11,7 @@
  * 预设供应商（均为 OpenAI 兼容格式）：
  *   local-llama, openai, deepseek, zhipu, siliconflow,
  *   qwen, volcengine, hunyuan, openrouter, together, groq,
- *   moonshot, github, custom
+ *   moonshot, github, mimo, custom
  */
 
 import { logger } from "./logger.js";
@@ -135,6 +135,12 @@ const PROVIDER_REGISTRY: Record<string, ProviderDef> = {
     defaultModel: "moonshot-v1-8k-vision-preview",
     envKey: "MOONSHOT_API_KEY",
     factory: (c) => new BaseVisionClient(c, { displayName: "Moonshot" }),
+  },
+  mimo: {
+    name: "小米 MiMo",
+    defaultModel: "mimo-v2.5",
+    envKey: "MIMO_API_KEY",
+    factory: (c) => new BaseVisionClient(c, { displayName: "MiMo" }),
   },
 
   // ──── 自定义（预留，用户提供完整 baseUrl） ────
@@ -445,6 +451,7 @@ function getEndpointFor(provider: string): string {
     volcengine: "https://ark.cn-beijing.volces.com/api/v3",
     hunyuan: "https://api.hunyuan.cloud.tencent.com/v1",
     moonshot: "https://api.moonshot.cn/v1",
+    mimo: "https://api.xiaomimimo.com/v1",
     custom: "",
   };
   // 环境变量可覆盖默认端点
