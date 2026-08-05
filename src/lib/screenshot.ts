@@ -56,12 +56,15 @@ public class WinCaptureV2
     [DllImport("user32.dll")] static extern IntPtr GetWindowDC(IntPtr hWnd);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr hdcDest, int xd, int yd, int w, int h, IntPtr hdcSrc, int xs, int ys, uint rop);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
     [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
 
     const int SRCCOPY = 0x00CC0020;
     const int SM_CXSCREEN = 0, SM_CYSCREEN = 1;
+    const int SW_RESTORE = 9;
 
     [StructLayout(LayoutKind.Sequential)]
     struct RECT { public int Left, Top, Right, Bottom; }
@@ -231,16 +234,36 @@ public class WinCaptureV2
         return ok ? 0 : 2;
     }
 
-    /// 窗口截图：DDA 桌面裁剪 → GDI 策略链。返回 0=成功 2=失败（调用方回退全屏裁剪）
+    /// 窗口截图策略链：
+    ///   1. PrintWindow(2) → 校验（窗口自绘，支持被遮挡/最小化窗口）
+    ///   2. PrintWindow(0) → 校验
+    ///   3. DDA 桌面帧裁剪（GPU 合成窗口兜底，所见即所得）
+    ///   4. BitBlt 可见区域 → 校验
+    /// 全部失败返回 2（调用方回退全屏裁剪）
     public static int CaptureWindow(IntPtr hwnd, string outPath)
     {
         SetProcessDPIAware();
+        // 最小化窗口先恢复（PrintWindow 依赖窗口自绘，最小化时内容不渲染）
+        if (IsIconic(hwnd))
+        {
+            ShowWindow(hwnd, SW_RESTORE);
+            System.Threading.Thread.Sleep(200);
+        }
         RECT rc;
         if (!GetWindowRect(hwnd, out rc)) return 2;
         int w = rc.Right - rc.Left, h = rc.Bottom - rc.Top;
         if (w <= 0 || h <= 0) return 2;
 
-        // 1. DDA 桌面帧裁剪窗口区域
+        // 1-2. PrintWindow 优先：能拿到被遮挡/最小化窗口的自身内容
+        Bitmap gdi = GdiWindowChain(hwnd, rc);
+        if (gdi != null)
+        {
+            bool ok = IsValid(gdi);
+            if (ok) { gdi.Save(outPath, ImageFormat.Png); gdi.Dispose(); return 0; }
+            gdi.Dispose();
+        }
+
+        // 3. DDA 桌面帧裁剪窗口区域（GPU 合成窗口兜底）
         Bitmap desktop = DdaDesktop();
         if (desktop != null)
         {
@@ -259,22 +282,13 @@ public class WinCaptureV2
                         return 0;
                     }
                     part.Dispose();
-                    return 2; // DDA 拿到了帧但内容无效（如被遮挡窗口的纯背景），交给 GDI 链
                 }
                 catch { desktop.Dispose(); }
             }
             else desktop.Dispose();
         }
 
-        // 2. GDI 策略链：PrintWindow(2) → PrintWindow(0) → BitBlt
-        Bitmap gdi = GdiWindowChain(hwnd, rc);
-        if (gdi != null)
-        {
-            bool ok = IsValid(gdi);
-            if (ok) gdi.Save(outPath, ImageFormat.Png);
-            gdi.Dispose();
-            return ok ? 0 : 2;
-        }
+        // 4. BitBlt 已包含在 GdiWindowChain 中，全部失败
         return 2;
     }
 
