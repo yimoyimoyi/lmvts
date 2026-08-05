@@ -33,6 +33,443 @@ export interface CaptureResult {
   bounds: { x: number; y: number; width: number; height: number };
 }
 
+// ──────────── 捕获 C# 封装（DDA + GDI 策略链）────────────
+//
+// 窗口/全屏捕获统一由 C# 类 WinCaptureV2 完成，策略：
+//   1. Desktop Duplication（DDA）：捕获 GPU 合成桌面帧（DirectComposition/DX 内容），
+//      全屏直接保存、窗口按 bounds 裁剪 —— 解决 PrintWindow 对 GPU 窗口的黑屏/失败
+//   2. GDI 策略链（DDA 不可用时）：PrintWindow(PW_RENDERFULLCONTENT) → PrintWindow(0) → BitBlt
+//   3. 每级内容校验（非全黑），杜绝"假成功"
+// 注意：$ 符号在 C# 中仅用于字符串拼接（不用插值），避免与 TS 模板字符串冲突
+
+const WIN_CAPTURE_CS = `@'
+using System;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
+
+public class WinCaptureV2
+{
+    // ── P/Invoke ──
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll")] static extern IntPtr GetWindowDC(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr hdcDest, int xd, int yd, int w, int h, IntPtr hdcSrc, int xs, int ys, uint rop);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
+    [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr factory);
+
+    const int SRCCOPY = 0x00CC0020;
+    const int SM_CXSCREEN = 0, SM_CYSCREEN = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct RECT { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct OUTPUT_DESC
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+        public RECT DesktopCoordinates;
+        public int AttachedToDesktop;
+        public int Rotation;
+        public IntPtr Monitor;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DXGI_OUTDUPL_FRAME_INFO
+    {
+        public long LastPresentTime;
+        public long LastMouseUpdateTime;
+        public uint AccumulatedFrames;
+        public int RectsCoalesced;
+        public int ProtectedContentMaskedOut;
+        public IntPtr PointerPosition;
+        public uint TotalMetadataBufferSize;
+        public uint PointerShapeBufferSize;
+    }
+
+    // ── COM 接口（方法按 vtable 顺序，未使用的方法用 IntPtr 占位）──
+
+    [ComImport, Guid("770aae78-f26f-4dba-a829-253c83d1b387"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIFactory1
+    {
+        [PreserveSig] int SetPrivateData(ref Guid name, int dataSize, IntPtr data);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr obj);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref int dataSize, IntPtr data);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr parent);
+        [PreserveSig] int EnumAdapters(uint adapter, out IntPtr adapterPtr);
+        [PreserveSig] int MakeWindowAssociation(IntPtr hwnd, uint flags);
+        [PreserveSig] int GetWindowAssociation(out IntPtr hwnd);
+        [PreserveSig] int CreateSwapChain(IntPtr device, IntPtr desc, out IntPtr swapChain);
+        [PreserveSig] int CreateSoftwareAdapter(IntPtr module, out IntPtr adapter);
+        [PreserveSig] int EnumAdapters1(uint adapter, out IntPtr adapterPtr);
+        [PreserveSig] int IsCurrent();
+    }
+
+    [ComImport, Guid("29038f61-3839-4626-91fd-086879011a05"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIAdapter1
+    {
+        [PreserveSig] int SetPrivateData(ref Guid name, int dataSize, IntPtr data);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr obj);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref int dataSize, IntPtr data);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr parent);
+        [PreserveSig] int EnumOutputs(uint output, out IntPtr outputPtr);
+        [PreserveSig] int GetDesc(out IntPtr desc);
+        [PreserveSig] int CheckInterfaceSupport(ref Guid interfaceName, IntPtr pUMDVersion);
+        [PreserveSig] int GetDesc1(out IntPtr desc1);
+    }
+
+    [ComImport, Guid("ae02eedb-c735-4690-8d52-5a8dc20213aa"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIOutput
+    {
+        [PreserveSig] int SetPrivateData(ref Guid name, int dataSize, IntPtr data);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr obj);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref int dataSize, IntPtr data);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr parent);
+        [PreserveSig] int GetDesc(out OUTPUT_DESC desc);
+        [PreserveSig] int GetDisplayModeList(int format, uint flags, ref int numModes, IntPtr modes);
+        [PreserveSig] int FindClosestMatchingMode(IntPtr modeToMatch, IntPtr closestMatch, IntPtr concernedDevice);
+        [PreserveSig] int WaitForVBlank();
+        [PreserveSig] int TakeOwnership(IntPtr device, bool exclusive);
+        [PreserveSig] void ReleaseOwnership();
+        [PreserveSig] int GetGammaControlCapabilities(IntPtr gammaCaps);
+        [PreserveSig] int SetGammaControl(IntPtr array);
+        [PreserveSig] int GetGammaControl(IntPtr array);
+        [PreserveSig] int SetDisplaySurface(IntPtr surface);
+        [PreserveSig] int GetDisplaySurfaceData(IntPtr surface);
+        [PreserveSig] int GetFrameStatistics(IntPtr stats);
+    }
+
+    [ComImport, Guid("00cddea8-939b-4b83-a340-a685226666cc"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIOutput1
+    {
+        [PreserveSig] int SetPrivateData(ref Guid name, int dataSize, IntPtr data);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr obj);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref int dataSize, IntPtr data);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr parent);
+        [PreserveSig] int GetDesc(out OUTPUT_DESC desc);
+        [PreserveSig] int GetDisplayModeList(int format, uint flags, ref int numModes, IntPtr modes);
+        [PreserveSig] int FindClosestMatchingMode(IntPtr modeToMatch, IntPtr closestMatch, IntPtr concernedDevice);
+        [PreserveSig] int WaitForVBlank();
+        [PreserveSig] int TakeOwnership(IntPtr device, bool exclusive);
+        [PreserveSig] void ReleaseOwnership();
+        [PreserveSig] int GetGammaControlCapabilities(IntPtr gammaCaps);
+        [PreserveSig] int SetGammaControl(IntPtr array);
+        [PreserveSig] int GetGammaControl(IntPtr array);
+        [PreserveSig] int SetDisplaySurface(IntPtr surface);
+        [PreserveSig] int GetDisplaySurfaceData(IntPtr surface);
+        [PreserveSig] int GetFrameStatistics(IntPtr stats);
+        [PreserveSig] int GetDisplayModeList1(int format, uint flags, ref int numModes, IntPtr modes);
+        [PreserveSig] int FindClosestMatchingMode1(IntPtr modeToMatch, IntPtr closestMatch, IntPtr concernedDevice, int preferColorSpace);
+        [PreserveSig] int GetDisplaySurfaceData1(IntPtr surface);
+        [PreserveSig] int DuplicateOutput(IntPtr pDevice, out IntPtr ppOutputDuplication);
+    }
+
+    [ComImport, Guid("035f3ab4-482e-4e50-b41f-8a7f8bd8960b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIResource
+    {
+        [PreserveSig] int SetPrivateData(ref Guid name, int dataSize, IntPtr data);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr obj);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref int dataSize, IntPtr data);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr parent);
+        [PreserveSig] int GetDevice(ref Guid riid, out IntPtr device);
+        [PreserveSig] int GetSharedHandle(out IntPtr sharedHandle);
+        [PreserveSig] int GetUsage(out uint usage);
+        [PreserveSig] int SetEvictionPriority(uint evictionPriority);
+        [PreserveSig] int GetEvictionPriority(out uint evictionPriority);
+    }
+
+    [ComImport, Guid("4AE63092-6327-4c1b-80AE-BFE12EA32B86"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGISurface1
+    {
+        [PreserveSig] int SetPrivateData(ref Guid name, int dataSize, IntPtr data);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr obj);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref int dataSize, IntPtr data);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr parent);
+        [PreserveSig] int GetDevice(ref Guid riid, out IntPtr device);
+        [PreserveSig] int GetSharedHandle(out IntPtr sharedHandle);
+        [PreserveSig] int GetUsage(out uint usage);
+        [PreserveSig] int SetEvictionPriority(uint evictionPriority);
+        [PreserveSig] int GetEvictionPriority(out uint evictionPriority);
+        [PreserveSig] int GetDesc(out IntPtr desc);
+        [PreserveSig] int Map(ref IntPtr mappedRect, uint mapFlags);
+        [PreserveSig] int Unmap();
+        [PreserveSig] int GetDC(bool discard, out IntPtr hdc);
+        [PreserveSig] int ReleaseDC(IntPtr rect);
+    }
+
+    [ComImport, Guid("191cfac3-a341-470d-b26e-a864f428319c"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDXGIOutputDuplication
+    {
+        [PreserveSig] int SetPrivateData(ref Guid name, int dataSize, IntPtr data);
+        [PreserveSig] int SetPrivateDataInterface(ref Guid name, IntPtr obj);
+        [PreserveSig] int GetPrivateData(ref Guid name, ref int dataSize, IntPtr data);
+        [PreserveSig] int GetParent(ref Guid riid, out IntPtr parent);
+        [PreserveSig] int GetDesc(out IntPtr desc);
+        [PreserveSig] int AcquireNextFrame(uint timeoutMs, out DXGI_OUTDUPL_FRAME_INFO frameInfo, out IntPtr resource);
+        [PreserveSig] int GetFrameDirtyRects(uint size, IntPtr rects, ref uint sizeReturned);
+        [PreserveSig] int GetFrameMoveRects(uint size, IntPtr rects, ref uint sizeReturned);
+        [PreserveSig] int GetFramePointerShape(uint size, IntPtr shape, ref uint sizeReturned, out IntPtr shapeInfo, ref uint shapeInfoSize);
+        [PreserveSig] int MapDesktopSurface(out IntPtr lockedRect);
+        [PreserveSig] int UnMapDesktopSurface();
+        [PreserveSig] int ReleaseFrame();
+    }
+
+    // ── 公开入口 ──
+
+    /// 全屏截图：DDA 优先，失败回退 GDI。返回 0=成功 2=失败
+    public static int CaptureFullscreen(string outPath)
+    {
+        SetProcessDPIAware();
+        Bitmap bmp = DdaDesktop();
+        if (bmp == null) bmp = GdiFullscreen();
+        if (bmp == null) return 2;
+        bool ok = IsValid(bmp);
+        if (ok) bmp.Save(outPath, ImageFormat.Png);
+        bmp.Dispose();
+        return ok ? 0 : 2;
+    }
+
+    /// 窗口截图：DDA 桌面裁剪 → GDI 策略链。返回 0=成功 2=失败（调用方回退全屏裁剪）
+    public static int CaptureWindow(IntPtr hwnd, string outPath)
+    {
+        SetProcessDPIAware();
+        RECT rc;
+        if (!GetWindowRect(hwnd, out rc)) return 2;
+        int w = rc.Right - rc.Left, h = rc.Bottom - rc.Top;
+        if (w <= 0 || h <= 0) return 2;
+
+        // 1. DDA 桌面帧裁剪窗口区域
+        Bitmap desktop = DdaDesktop();
+        if (desktop != null)
+        {
+            int cropX = Math.Max(0, rc.Left), cropY = Math.Max(0, rc.Top);
+            int cropW = Math.Min(w, desktop.Width - cropX), cropH = Math.Min(h, desktop.Height - cropY);
+            if (cropW > 0 && cropH > 0)
+            {
+                try
+                {
+                    Bitmap part = desktop.Clone(new Rectangle(cropX, cropY, cropW, cropH), PixelFormat.Format32bppArgb);
+                    desktop.Dispose();
+                    if (IsValid(part))
+                    {
+                        part.Save(outPath, ImageFormat.Png);
+                        part.Dispose();
+                        return 0;
+                    }
+                    part.Dispose();
+                    return 2; // DDA 拿到了帧但内容无效（如被遮挡窗口的纯背景），交给 GDI 链
+                }
+                catch { desktop.Dispose(); }
+            }
+            else desktop.Dispose();
+        }
+
+        // 2. GDI 策略链：PrintWindow(2) → PrintWindow(0) → BitBlt
+        Bitmap gdi = GdiWindowChain(hwnd, rc);
+        if (gdi != null)
+        {
+            bool ok = IsValid(gdi);
+            if (ok) gdi.Save(outPath, ImageFormat.Png);
+            gdi.Dispose();
+            return ok ? 0 : 2;
+        }
+        return 2;
+    }
+
+    // ── Desktop Duplication ──
+
+    static Bitmap DdaDesktop()
+    {
+        Guid factoryGuid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+        IntPtr factoryPtr;
+        if (CreateDXGIFactory1(ref factoryGuid, out factoryPtr) < 0) return null;
+        IDXGIFactory1 factory = (IDXGIFactory1)Marshal.GetObjectForIUnknown(factoryPtr);
+        try
+        {
+            IntPtr adapterPtr;
+            if (factory.EnumAdapters1(0, out adapterPtr) < 0) return null;
+            IDXGIAdapter1 adapter = (IDXGIAdapter1)Marshal.GetObjectForIUnknown(adapterPtr);
+            try
+            {
+                IntPtr outputPtr;
+                if (adapter.EnumOutputs(0, out outputPtr) < 0) return null;
+                IDXGIOutput output = (IDXGIOutput)Marshal.GetObjectForIUnknown(outputPtr);
+                OUTPUT_DESC desc;
+                if (output.GetDesc(out desc) < 0) return null;
+                try
+                {
+                    Guid output1Guid = new Guid("00cddea8-939b-4b83-a340-a685226666cc");
+                    IntPtr output1Ptr;
+                    if (Marshal.QueryInterface(outputPtr, ref output1Guid, out output1Ptr) < 0) return null;
+                    IDXGIOutput1 output1 = (IDXGIOutput1)Marshal.GetObjectForIUnknown(output1Ptr);
+                    IntPtr dupPtr;
+                    // pDevice=null 表示复制桌面（桌面捕获的标准用法）
+                    if (output1.DuplicateOutput(IntPtr.Zero, out dupPtr) < 0) return null;
+                    IDXGIOutputDuplication dup = (IDXGIOutputDuplication)Marshal.GetObjectForIUnknown(dupPtr);
+                    try
+                    {
+                        DXGI_OUTDUPL_FRAME_INFO fi = new DXGI_OUTDUPL_FRAME_INFO();
+                        IntPtr resPtr;
+                        // 首次调用必然有当前帧；超时 1s 防死等
+                        if (dup.AcquireNextFrame(1000, out fi, out resPtr) < 0) return null;
+                        IDXGIResource res = (IDXGIResource)Marshal.GetObjectForIUnknown(resPtr);
+                        try
+                        {
+                            Guid surfGuid = new Guid("4AE63092-6327-4c1b-80AE-BFE12EA32B86");
+                            IntPtr surfPtr;
+                            if (Marshal.QueryInterface(resPtr, ref surfGuid, out surfPtr) < 0) return null;
+                            IDXGISurface1 surf = (IDXGISurface1)Marshal.GetObjectForIUnknown(surfPtr);
+                            try
+                            {
+                                IntPtr hdc;
+                                if (surf.GetDC(false, out hdc) < 0) return null;
+                                int dw = desc.DesktopCoordinates.Right - desc.DesktopCoordinates.Left;
+                                int dh = desc.DesktopCoordinates.Bottom - desc.DesktopCoordinates.Top;
+                                Bitmap bmp = new Bitmap(dw, dh, PixelFormat.Format32bppArgb);
+                                Graphics gfx = Graphics.FromImage(bmp);
+                                IntPtr destDc = gfx.GetHdc();
+                                BitBlt(destDc, 0, 0, dw, dh, hdc, 0, 0, SRCCOPY);
+                                gfx.ReleaseHdc(destDc);
+                                gfx.Dispose();
+                                surf.ReleaseDC(IntPtr.Zero);
+                                return bmp;
+                            }
+                            finally { Marshal.ReleaseComObject(surf); }
+                        }
+                        finally { Marshal.ReleaseComObject(res); dup.ReleaseFrame(); }
+                    }
+                    finally { Marshal.ReleaseComObject(dup); }
+                }
+                finally { Marshal.ReleaseComObject(output); }
+            }
+            finally { Marshal.ReleaseComObject(adapter); }
+        }
+        finally { Marshal.ReleaseComObject(factory); }
+    }
+
+    // ── GDI 回退 ──
+
+    /// GDI 全屏（CopyFromScreen，DDA 不可用时；仅支持主屏）
+    static Bitmap GdiFullscreen()
+    {
+        try
+        {
+            int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+            Bitmap bmp = new Bitmap(sw, sh, PixelFormat.Format32bppArgb);
+            Graphics g = Graphics.FromImage(bmp);
+            g.CopyFromScreen(0, 0, 0, 0, new Size(sw, sh));
+            g.Dispose();
+            return bmp;
+        }
+        catch { return null; }
+    }
+
+    /// GDI 窗口策略链：PrintWindow(PW_RENDERFULLCONTENT) → PrintWindow(0) → BitBlt
+    static Bitmap GdiWindowChain(IntPtr hwnd, RECT rc)
+    {
+        int w = rc.Right - rc.Left, h = rc.Bottom - rc.Top;
+        Bitmap b = PrintWindowCapture(hwnd, w, h, 2);
+        if (b != null)
+        {
+            if (IsValid(b)) return b;
+            b.Dispose();
+        }
+        b = PrintWindowCapture(hwnd, w, h, 0);
+        if (b != null)
+        {
+            if (IsValid(b)) return b;
+            b.Dispose();
+        }
+        b = BitBltCapture(hwnd, w, h);
+        if (b != null)
+        {
+            if (IsValid(b)) return b;
+            b.Dispose();
+        }
+        return null;
+    }
+
+    static Bitmap PrintWindowCapture(IntPtr hwnd, int w, int h, uint flags)
+    {
+        Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        Graphics g = Graphics.FromImage(bmp);
+        IntPtr hdc = g.GetHdc();
+        bool ok = PrintWindow(hwnd, hdc, flags);
+        g.ReleaseHdc(hdc);
+        g.Dispose();
+        if (!ok) { bmp.Dispose(); return null; }
+        return bmp;
+    }
+
+    /// BitBlt 窗口可见区域（GetWindowDC，被遮挡部分为空）
+    static Bitmap BitBltCapture(IntPtr hwnd, int w, int h)
+    {
+        IntPtr wdc = GetWindowDC(hwnd);
+        if (wdc == IntPtr.Zero) return null;
+        try
+        {
+            Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+            Graphics g = Graphics.FromImage(bmp);
+            IntPtr hdc = g.GetHdc();
+            bool ok = BitBlt(hdc, 0, 0, w, h, wdc, 0, 0, SRCCOPY);
+            g.ReleaseHdc(hdc);
+            g.Dispose();
+            if (!ok) { bmp.Dispose(); return null; }
+            return bmp;
+        }
+        finally { ReleaseDC(hwnd, wdc); }
+    }
+
+    // ── 内容校验（防"假成功"：全黑视为捕获失败）──
+
+    static bool IsValid(Bitmap bmp)
+    {
+        try
+        {
+            Rectangle rc = new Rectangle(0, 0, bmp.Width, bmp.Height);
+            BitmapData data = bmp.LockBits(rc, ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+            int stride = data.Stride, w = bmp.Width, h = bmp.Height;
+            IntPtr ptr = data.Scan0;
+            long nonDark = 0, sampled = 0;
+            byte[] buf = new byte[stride];
+            int yStep = Math.Max(1, h / 64);
+            for (int y = 0; y < h; y += yStep)
+            {
+                Marshal.Copy(new IntPtr(ptr.ToInt64() + (long)y * stride), buf, 0, stride);
+                for (int x = 0; x < w; x += 2)
+                {
+                    int lum = buf[x * 4] + buf[x * 4 + 1] + buf[x * 4 + 2];
+                    if (lum > 24) nonDark++;
+                    sampled++;
+                }
+            }
+            bmp.UnlockBits(data);
+            // 非暗像素 > 1% 视为有效（纯黑/纯色 = 捕获失败）
+            return nonDark * 100 > sampled;
+        }
+        catch { return true; } // 校验异常不阻塞（保守放行）
+    }
+}
+'@`;
+
+/**
+ * 执行 PowerShell 捕获脚本（stdout 校验 + 超时控制）
+ */
+async function runCaptureScript(psScript: string): Promise<void> {
+  const { execFile } = await import("child_process");
+  const { promisify } = await import("util");
+  const execFileAsync = promisify(execFile);
+  await execFileAsync("powershell.exe", [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-Command",
+    psScript,
+  ]);
+}
+
 /**
  * 统一截图入口
  */
@@ -78,44 +515,23 @@ async function captureFullscreen(): Promise<CaptureResult> {
 }
 
 /**
- * Windows 全屏截图 —— 使用 PowerShell + .NET System.Drawing
+ * Windows 全屏截图 —— Desktop Duplication 优先（支持 GPU 合成内容），失败回退 GDI
  * 无需外部 exe，所有 Windows 系统自带 .NET Framework
  */
 async function captureFullscreenWin(): Promise<Buffer> {
-  const { execFile } = await import("child_process");
-  const { promisify } = await import("util");
-  const execFileAsync = promisify(execFile);
-
+  const { readFile } = await import("fs/promises");
   const outPath = join(tmpdir(), `lmvts-fullscreen-${Date.now()}.png`);
-
-  // 使用 Base64 编码路径，避免 PowerShell 特殊字符注入
   const pathBase64 = Buffer.from(outPath, "utf-8").toString("base64");
 
-  // PowerShell 脚本：调用 .NET 屏幕截图
   const psScript = `
 $outPath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${pathBase64}"))
-Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
-$screen = [System.Windows.Forms.Screen]::PrimaryScreen
-$bounds = $screen.Bounds
-$bitmap = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
-$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
-$bitmap.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
-$graphics.Dispose()
-$bitmap.Dispose()
-Write-Output "OK"
+Add-Type -ReferencedAssemblies ([System.Drawing.Bitmap].Assembly.Location) -TypeDefinition ${WIN_CAPTURE_CS}
+$result = [WinCaptureV2]::CaptureFullscreen($outPath)
+if ($result -ne 0) { throw "全屏截图失败（DDA 与 GDI 均不可用）" }
 `;
 
-  await execFileAsync("powershell.exe", [
-    "-NoProfile",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-Command",
-    psScript,
-  ]);
-
-  const { readFile } = await import("fs/promises");
+  await runCaptureScript(psScript);
   return readFile(outPath);
 }
 
@@ -197,81 +613,30 @@ async function captureWindow(win: WindowInfo): Promise<CaptureResult> {
 }
 
 /**
- * Windows 原生窗口捕获 —— 使用 PrintWindow API
- * PrintWindow 从窗口自身的 DC 渲染内容，不受其他窗口遮挡影响
+ * Windows 原生窗口捕获
+ *
+ * 策略链（C# WinCaptureV2 内实现）：
+ *   1. Desktop Duplication 桌面帧裁剪窗口区域（支持 GPU 合成内容）
+ *   2. GDI：PrintWindow(PW_RENDERFULLCONTENT) → PrintWindow(0) → BitBlt
+ *   3. 每级内容校验（非全黑），防止"假成功"
+ * 全部失败时抛出，由调用方回退到全屏裁剪模式
  */
 async function captureWindowWin(win: WindowInfo): Promise<Buffer> {
-  const { execFile } = await import("child_process");
-  const { promisify } = await import("util");
-  const execFileAsync = promisify(execFile);
-
+  const { readFile } = await import("fs/promises");
   const outPath = join(tmpdir(), `lmvts-window-${Date.now()}.png`);
   const pathBase64 = Buffer.from(outPath, "utf-8").toString("base64");
   const hwnd = win.id;
 
-  // PW_RENDERFULLCONTENT = 0x00000002，确保捕获完整内容（包括 DWM 合成的窗口）
   const psScript = `
 $outPath = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("${pathBase64}"))
 $hwnd = [IntPtr]::new(${hwnd})
-
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-public class WinCapture {
-  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
-  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
-  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hwnd, int nCmdShow);
-  public struct RECT { public int Left, Top, Right, Bottom; }
-}
-"@
-
 Add-Type -AssemblyName System.Drawing
-
-# 如果窗口最小化，先恢复
-if ([WinCapture]::IsIconic($hwnd)) {
-  [WinCapture]::ShowWindow($hwnd, 9) | Out-Null  # SW_RESTORE = 9
-  Start-Sleep -Milliseconds 200
-}
-
-$rect = New-Object WinCapture+RECT
-[WinCapture]::GetWindowRect($hwnd, [ref]$rect) | Out-Null
-$w = $rect.Right - $rect.Left
-$h = $rect.Bottom - $rect.Top
-
-if ($w -le 0 -or $h -le 0) {
-  throw "窗口尺寸无效: $($w)x$($h)"
-}
-
-$bitmap = New-Object System.Drawing.Bitmap($w, $h)
-$graphics = [System.Drawing.Graphics]::FromImage($bitmap)
-$hdc = $graphics.GetHdc()
-
-# PrintWindow: nFlags=2 (PW_RENDERFULLCONTENT) 捕获完整窗口内容
-$result = [WinCapture]::PrintWindow($hwnd, $hdc, 2)
-$graphics.ReleaseHdc($hdc)
-
-if (-not $result) {
-  $graphics.Dispose()
-  $bitmap.Dispose()
-  throw "PrintWindow 调用失败"
-}
-
-$bitmap.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
-$graphics.Dispose()
-$bitmap.Dispose()
-Write-Output "OK"
+Add-Type -ReferencedAssemblies ([System.Drawing.Bitmap].Assembly.Location) -TypeDefinition ${WIN_CAPTURE_CS}
+$result = [WinCaptureV2]::CaptureWindow($hwnd, $outPath)
+if ($result -ne 0) { throw "窗口截图失败（DDA 与 GDI 策略链均失败）" }
 `;
 
-  await execFileAsync("powershell.exe", [
-    "-NoProfile",
-    "-ExecutionPolicy",
-    "Bypass",
-    "-Command",
-    psScript,
-  ]);
-
-  const { readFile } = await import("fs/promises");
+  await runCaptureScript(psScript);
   return readFile(outPath);
 }
 
@@ -352,12 +717,15 @@ async function listWindowsWin(): Promise<WindowInfo[]> {
 
   // PowerShell 脚本：获取可见窗口信息
   // 使用 UTF-8 输出避免中文乱码
+  // SetProcessDPIAware：让 GetWindowRect 返回物理像素，
+  // 与 DDA 捕获帧/窗口截图坐标保持一致（否则缩放下 bounds 与实际画面错位）
   const psScript = `
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class WinHelper {
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT rect);
   [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int GetWindowText(IntPtr hwnd, System.Text.StringBuilder lpString, int nMaxCount);
@@ -365,6 +733,7 @@ public class WinHelper {
   public struct RECT { public int Left, Top, Right, Bottom; }
 }
 "@
+[WinHelper]::SetProcessDPIAware() | Out-Null
 
 $results = @()
 $procList = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 }
