@@ -489,6 +489,7 @@ LMVTS_VISION_CONFIGS (JSON)  >  VISION_PROVIDER (供应商预设)  >  默认 loc
 # 开启 debug 日志
 export LMVTS_DEBUG=1
 # 日志文件位置：~/.lmvts/lmvts-YYYY-MM-DD.log
+# 日志自动管理：单日文件超 10MB 自动轮转（.1 后缀）；启动时自动清理 7 天前的旧日志
 
 # 手动安装 skill
 npm run setup

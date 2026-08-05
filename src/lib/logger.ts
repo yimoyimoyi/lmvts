@@ -5,12 +5,17 @@
  * 重定向 console 方法到 logger，防止误用 stdout
  */
 
-import { mkdirSync, appendFileSync } from "fs";
+import { mkdirSync, appendFileSync, readdirSync, statSync, rmSync, existsSync, renameSync } from "fs";
 import { join } from "path";
 import { homedir } from "os";
 
 const LOG_LEVELS = { debug: 0, info: 1, warn: 2, error: 3 } as const;
 type LogLevel = keyof typeof LOG_LEVELS;
+
+/** 单日日志文件大小上限（超过后轮转为 .1 后缀） */
+const MAX_LOG_BYTES = 10 * 1024 * 1024; // 10MB
+/** 旧日志保留天数（启动时清理更早的日志文件） */
+const MAX_LOG_KEEP_DAYS = 7;
 
 class Logger {
   private logFilePath: string | null = null;
@@ -39,10 +44,34 @@ class Logger {
       const homeDir = homedir();
       const logDir = join(homeDir, ".lmvts");
       mkdirSync(logDir, { recursive: true });
+      // 启动时清理过期旧日志（超过保留天数的 lmvts-*.log）
+      this.cleanupOldLogs(logDir);
       const dateStr = new Date().toISOString().split("T")[0];
       this.logFilePath = join(logDir, `lmvts-${dateStr}.log`);
     } catch {
       // 无法创建日志文件只输出到 stderr
+    }
+  }
+
+  /** 清理超过保留天数的旧日志文件（防止磁盘被无限增长的日志占满） */
+  private cleanupOldLogs(logDir: string) {
+    const cutoffMs = Date.now() - MAX_LOG_KEEP_DAYS * 24 * 60 * 60 * 1000;
+    let names: string[];
+    try {
+      names = readdirSync(logDir);
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      if (!name.startsWith("lmvts-") || !name.endsWith(".log")) continue;
+      try {
+        const filePath = join(logDir, name);
+        if (statSync(filePath).mtimeMs < cutoffMs) {
+          rmSync(filePath, { force: true });
+        }
+      } catch {
+        // 单个文件清理失败忽略，不阻塞启动
+      }
     }
   }
 
@@ -57,6 +86,11 @@ class Logger {
 
     if (this.logFilePath) {
       try {
+        // 当日日志超过大小上限时轮转（lmvts-YYYY-MM-DD.log → lmvts-YYYY-MM-DD.1.log），
+        // 防止单文件无限增长；.1 文件下次轮转时被覆盖
+        if (existsSync(this.logFilePath) && statSync(this.logFilePath).size > MAX_LOG_BYTES) {
+          renameSync(this.logFilePath, `${this.logFilePath}.1`);
+        }
         appendFileSync(this.logFilePath, logLine + "\n");
       } catch {
         // 文件写入失败静默忽略
