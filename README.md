@@ -135,6 +135,18 @@ export VISION_PROVIDER=qwen
 export DASHSCOPE_API_KEY=sk-xxx
 ```
 
+> **持久化配置（推荐）**：MCP 客户端的环境变量可能在重启时被覆盖/清空，
+> 可将供应商配置写入 `~/.lmvts/config.json`，启动时自动读取（优先级低于环境变量）：
+>
+> ```json
+> {
+>   "provider": "mimo",
+>   "apiKey": "sk-xxx",
+>   "model": "mimo-v2.5"
+> }
+> ```
+> 支持 `provider`、`apiKey`、`model` 三个字段（`custom` 供应商的 baseUrl 仍需 `CUSTOM_BASE_URL` 环境变量）。
+
 | 供应商 | 环境变量 | 默认模型 |
 |--------|---------|----------|
 | **local-llama** ⭐默认 | — | auto（当前加载的模型） |

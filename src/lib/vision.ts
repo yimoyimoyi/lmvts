@@ -16,6 +16,9 @@
 
 import { logger } from "./logger.js";
 import { withRetry } from "./retry.js";
+import { readFileSync } from "fs";
+import { join } from "path";
+import { homedir } from "os";
 
 // ──── 接口 ────
 
@@ -392,6 +395,35 @@ function fetchWithTimeout(url: string, opts: {
 
 // ──── 配置解析 ────
 
+// ──── 持久化配置文件（~/.lmvts/config.json）────
+//
+// MCP 客户端的环境变量配置（如 .claude.json 的 env）可能在重启时被覆盖/清空，
+// 导致供应商每次回退默认值。配置文件提供持久化兜底，启动时自动读取：
+//   { "provider": "mimo", "apiKey": "sk-xxx", "model": "mimo-v2.5" }
+// 优先级：环境变量 > 配置文件 > 默认 local-llama
+
+interface FileConfig {
+  provider?: string;
+  apiKey?: string;
+  model?: string;
+}
+
+function readFileConfig(): FileConfig | null {
+  try {
+    const path = join(homedir(), ".lmvts", "config.json");
+    const raw = readFileSync(path, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      provider: parsed.provider ? String(parsed.provider) : undefined,
+      apiKey: parsed.apiKey ? String(parsed.apiKey) : undefined,
+      model: parsed.model ? String(parsed.model) : undefined,
+    };
+  } catch {
+    return null; // 文件不存在或解析失败 → 不启用文件配置
+  }
+}
+
 /** 获取当前生效的视觉 API 配置 */
 export function resolveConfig(): { client: VisionClient; raw: ApiConfig } {
   // 1. 优先读取 LMVTS_VISION_CONFIGS（旧方式兼容）
@@ -404,8 +436,11 @@ export function resolveConfig(): { client: VisionClient; raw: ApiConfig } {
     };
   }
 
-  // 2. 读取 VISION_PROVIDER（新方式）
-  const providerName = (process.env.VISION_PROVIDER || "local-llama").toLowerCase().trim();
+  // 2. 读取 VISION_PROVIDER（环境变量）→ 持久化配置文件兜底
+  const fileCfg = readFileConfig();
+  const providerName = (
+    process.env.VISION_PROVIDER || fileCfg?.provider || "local-llama"
+  ).toLowerCase().trim();
   const def = PROVIDER_REGISTRY[providerName];
   if (!def) {
     throw new Error(
@@ -416,21 +451,23 @@ export function resolveConfig(): { client: VisionClient; raw: ApiConfig } {
   // 解析 baseUrl
   let baseUrl = getEndpointFor(providerName);
   if (!baseUrl) {
-    // custom 强制要求环境变量
+    // custom 强制要求 CUSTOM_BASE_URL（环境变量）
     baseUrl = process.env.CUSTOM_BASE_URL || "";
     if (!baseUrl) throw new Error("自定义供应商需设置 CUSTOM_BASE_URL");
   }
 
-  // 解析 API Key
-  const apiKey = def.envKey ? (process.env[def.envKey] || "") : "";
+  // 解析 API Key：环境变量 > 配置文件
+  const apiKey = def.envKey
+    ? (process.env[def.envKey] || fileCfg?.apiKey || "")
+    : "";
 
   // custom 强制要求 API Key
   if (providerName === "custom" && !apiKey) {
     throw new Error("自定义供应商需设置 CUSTOM_API_KEY");
   }
 
-  // 解析模型名
-  const model = process.env.MODEL_NAME || def.defaultModel || undefined;
+  // 解析模型名：环境变量 > 配置文件 > 预设默认
+  const model = process.env.MODEL_NAME || fileCfg?.model || def.defaultModel || undefined;
 
   const config: ApiConfig = { name: def.name, baseUrl, apiKey, model };
   return { client: def.factory(config), raw: config };
@@ -482,21 +519,29 @@ function readJsonConfigs(): ApiConfig[] {
 
 /** 获取所有可用的供应商列表 */
 export function getAvailableProviders(): { id: string; name: string; configured: boolean }[] {
-  return Object.entries(PROVIDER_REGISTRY).map(([id, def]) => ({
-    id,
-    name: def.name,
-    configured: def.envKey ? !!process.env[def.envKey] : true,
-  }));
+  const fileCfg = readFileConfig();
+  return Object.entries(PROVIDER_REGISTRY).map(([id, def]) => {
+    // 配置文件中的 apiKey 仅对配置的 provider 生效
+    const fileKey = fileCfg?.provider?.toLowerCase() === id ? fileCfg.apiKey : undefined;
+    return {
+      id,
+      name: def.name,
+      configured: def.envKey ? !!(process.env[def.envKey] || fileKey) : true,
+    };
+  });
 }
 
 /** 获取当前配置的展示信息 */
 export function getCurrentConfigInfo(): { provider: string; model: string; baseUrl: string; hasKey: boolean } {
-  const provider = (process.env.VISION_PROVIDER || "local-llama").toLowerCase().trim();
+  const fileCfg = readFileConfig();
+  const provider = (process.env.VISION_PROVIDER || fileCfg?.provider || "local-llama").toLowerCase().trim();
   const def = PROVIDER_REGISTRY[provider];
-  const apiKey = def?.envKey ? (process.env[def.envKey] || "") : "";
+  const apiKey = def?.envKey
+    ? (process.env[def.envKey] || fileCfg?.apiKey || "")
+    : "";
   return {
     provider: def?.name || provider,
-    model: process.env.MODEL_NAME || def?.defaultModel || "auto",
+    model: process.env.MODEL_NAME || fileCfg?.model || def?.defaultModel || "auto",
     baseUrl: getEndpointFor(provider),
     hasKey: !!apiKey,
   };
